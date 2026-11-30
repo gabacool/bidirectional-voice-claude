@@ -472,6 +472,16 @@ def _post_json_stream(url: str, obj: dict, timeout: int = 120):
     return resp.status, ttfb, total, first + rest
 
 
+# --------------------------------------------------------------------------- #
+# Live integration tests — /v1/audio/speech against the running service.
+# --------------------------------------------------------------------------- #
+_SPEECH_TEXT = (
+    "This is the first sentence for a streaming speech test. "
+    "Here is a second sentence so the model keeps generating. "
+    "And a third sentence makes sure the response spans several chunks."
+)
+
+
 def test_speech_streaming_wav_live() -> None:
     base = os.environ.get("VOICE_API_URL")
     if not base:
