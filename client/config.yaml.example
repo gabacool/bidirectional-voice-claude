@@ -33,8 +33,11 @@ local:
   tts_seek_seconds: 15              # Option+< / Option+> step while speaking
   tts_max_pause_seconds: 0.2        # Cap inter-sentence silence on the batch path (0 = off)
 
-  # Active TTS engine: qwen | breeze | vireo | fish  (switch here; the
-  # running voice API picks it up on the next request, no restart)
+  # Active TTS engine: qwen | breeze | vireo | fish. Switch here, then press
+  # Option+S (or Option+Shift+S): the voice API reloads config.yaml on those
+  # requests and swaps the engine (Fish ~15 s first load), no restart. LAN
+  # requests (/synthesize, /v1/audio/speech) never reload, so they keep
+  # the current engine until then.
   tts_engine: fish
 
   # --- qwen (on-device Qwen3-TTS via mlx-audio) ---

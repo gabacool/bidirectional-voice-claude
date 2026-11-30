@@ -537,7 +537,7 @@ def test_speech_bad_response_format_live() -> None:
         pytest.skip("requires live voice service; set VOICE_API_URL")
     url = base.rstrip("/") + "/v1/audio/speech"
     status, _ttfb, _total, body = _post_json_stream(
-        url, {"input": "hello", "response_format": "mp3"}
+        url, {"input": "hello", "response_format": "flac"}
     )
     assert status == 400, body
     payload = json.loads(body)
