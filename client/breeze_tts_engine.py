@@ -238,11 +238,16 @@ class BreezeTTS:
 
     def _generation_kwargs(self, text: str, voice: str | None = None,
                            streaming_interval: float | None = None,
-                           *, for_lock: bool = False) -> dict | None:
+                           *, for_lock: bool = False,
+                           ref: tuple[str | None, str | None] | None = None,
+                           ) -> dict | None:
+        """``ref`` = (ref_audio, ref_text) captured at the start of a read, so
+        a config reload mid-read cannot change the voice between pieces."""
+        ref_audio, ref_text = ref if ref is not None else (self.ref_audio, self.ref_text)
         speech_text = _prepare_for_speech(text)
         if not speech_text:
             return None
-        cloning = bool(self.ref_audio) and not for_lock
+        cloning = bool(ref_audio) and not for_lock
         kwargs = dict(
             text=speech_text,
             # Design/lock keeps yaml cfg_scale (4). Clone at 1.0 so CFG does
@@ -268,12 +273,12 @@ class BreezeTTS:
             # (_split_for_breeze), so each piece gets its own budget.
             split_pattern=None,
         )
-        if for_lock or not self.ref_audio:
+        if for_lock or not ref_audio:
             kwargs["instruct"] = self.instruct
         else:
-            kwargs["ref_audio"] = self.ref_audio
-            if self.ref_text:
-                kwargs["ref_text"] = self.ref_text
+            kwargs["ref_audio"] = ref_audio
+            if ref_text:
+                kwargs["ref_text"] = ref_text
         # Origin chat may send OpenAI names (nova, alloy). mlx-audio hangs or
         # errors on those; keep only Breeze speaker tags (S0, S1, …).
         if voice:
@@ -329,11 +334,16 @@ class BreezeTTS:
             return
         self._ensure_model()
         self._ensure_voice_lock()
+        # One voice per read: Option+S pause/resume reloads config.yaml, and a
+        # reload resets ref_audio until the next read re-locks it. Without this
+        # snapshot the remaining pieces would fall back to random design voices.
+        ref = (self.ref_audio, self.ref_text)
         pieces = _split_for_breeze(_prepare_for_speech(text))
         total = len(pieces)
         for i, piece in enumerate(pieces, 1):
             kwargs = self._generation_kwargs(
                 piece, voice=voice, streaming_interval=streaming_interval,
+                ref=ref,
             )
             if kwargs is None:
                 continue

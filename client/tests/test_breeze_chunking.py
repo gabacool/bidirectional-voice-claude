@@ -192,3 +192,27 @@ def test_lowercase_sentences_wrap_at_sentence_ends():
     assert len(pieces) > 1
     assert all(p.endswith(".") for p in pieces), pieces
     assert " ".join(pieces).split() == text.split()
+
+
+def test_config_reload_mid_read_keeps_one_voice(tmp_path, monkeypatch):
+    """Option+S pause/resume reloads config.yaml; apply_config resets ref_audio
+    until the next read re-locks. Pieces after the reload must keep the voice
+    the read started with, not fall back to random design (instruct) voices."""
+    lock = tmp_path / "lock.wav"
+    _write_silence_wav(lock)
+    calls = []
+    tts = BreezeTTS({"breeze_lock_audio": str(lock)})
+
+    class FakeModel:
+        def generate(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                tts.apply_config({"breeze_lock_audio": str(lock)})  # mid-read reload
+            yield _Chunk(np.ones(10, dtype=np.float32))
+
+    tts._model = FakeModel()
+    monkeypatch.setattr(BreezeTTS, "_ensure_model", lambda self: None)
+    list(tts.synthesize_stream(ARTICLE))
+    assert len(calls) > 2
+    assert all(kw.get("ref_audio") == str(lock) for kw in calls)
+    assert not any("instruct" in kw for kw in calls)
