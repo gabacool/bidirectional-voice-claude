@@ -156,3 +156,39 @@ def test_stop_between_pieces_stops_generating(tmp_path, monkeypatch):
     monkeypatch.setattr("breeze_tts_engine._play_tape", lambda *a, **k: None)
     tts.synthesize_and_play(ARTICLE, stop_event=stop)
     assert len(calls) == 1
+
+
+_ZH = "今天天氣很好，我們一起去公園散步。明天可能會下雨！你覺得呢？"
+
+
+def test_chinese_splits_at_full_width_sentence_ends():
+    """Review finding 1: no space follows 。！？ in Chinese; still a boundary."""
+    text = _ZH * 30
+    pieces = _split_for_breeze(text)
+    assert len(pieces) > 1
+    assert "".join(pieces) == text
+    assert all(p.endswith(("。", "！", "？")) for p in pieces), pieces
+
+
+def test_mostly_cjk_text_uses_the_smaller_piece_size():
+    """Review finding 3: ~4-5 CJK chars/s, so 400 chars would pass the
+    1024-frame (82 s) cap. CJK pieces stay at MAX_PIECE_CHARS_CJK."""
+    from breeze_tts_engine import MAX_PIECE_CHARS_CJK
+
+    pieces = _split_for_breeze(_ZH * 30)
+    assert max(map(len, pieces)) <= MAX_PIECE_CHARS_CJK < MAX_PIECE_CHARS
+    # English with a few CJK words keeps the normal size.
+    mixed = ("This sentence mentions 公園 once. " * 40).strip()
+    assert max(map(len, _split_for_breeze(mixed))) > MAX_PIECE_CHARS_CJK
+
+
+def test_lowercase_sentences_wrap_at_sentence_ends():
+    """Review finding 2: '. lowercase' is not a boundary in the first pass, so
+    the wrap must still prefer a full stop over a bare space."""
+    text = " ".join(
+        f"i went home late because it was raining number {i}." for i in range(60)
+    )
+    pieces = _split_for_breeze(text)
+    assert len(pieces) > 1
+    assert all(p.endswith(".") for p in pieces), pieces
+    assert " ".join(pieces).split() == text.split()

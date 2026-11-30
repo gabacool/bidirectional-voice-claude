@@ -61,22 +61,40 @@ MAX_PIECE_CHARS = 400
 # Per-piece runaway cap: 1024 frames = 82 s of audio, so reference + text +
 # a missed-EOS runaway still stays inside 2048 positions.
 PIECE_TOKEN_CEILING = 1024
+# Mandarin is read at ~4-5 chars/s, so 400 CJK chars (~90 s) would hit the
+# 82 s cap above. Mostly-CJK text uses 160-char pieces (~35 s).
+MAX_PIECE_CHARS_CJK = 160
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]")
 
-# A sentence ends at . ! ? (full-width too, with optional closing quotes or
-# brackets) followed by whitespace and a non-lowercase start ("(most?) outputs"
-# and "e.g. this" stay whole), or at a line break (headings, list items).
-_SENTENCE_END = re.compile(r"(?<=[.!?\u3002\uff01\uff1f])[\"')\]\u201d\u2019]*\s+(?=[^a-z])|\n+")
-_CLAUSE_END = re.compile(r"(?<=[,;:\u2014])\s+")
+# A sentence ends at:
+# - . ! ? (optional closing quotes/brackets) followed by whitespace and a
+#   non-lowercase start ("(most?) outputs" and "e.g. this" stay whole);
+# - full-width \u3002\uff01\uff1f (optional closers), with or without whitespace, since
+#   Chinese and Japanese put no space after them;
+# - a line break (headings, list items).
+_SENTENCE_END = re.compile(
+    r"(?<=[.!?])[\"')\]\u201d\u2019]*\s+(?=[^a-z])"
+    r"|(?<=[\u3002\uff01\uff1f])[\"')\]\u201d\u2019\u300d\u300f\uff09]*\s*"
+    r"|\n+"
+)
+# Inside an over-long "sentence" (e.g. all-lowercase chat text, where the
+# lookahead above refuses ". lowercase"), prefer any sentence mark, then a
+# clause mark, then a space.
+_WRAP_PATTERNS = (
+    re.compile(r"(?<=[.!?\u3002\uff01\uff1f])\s*"),
+    re.compile(r"(?<=[,;:\u2014\uff0c\uff1b\uff1a\u3001])\s*"),
+    re.compile(r"\s+"),
+)
 
 
 def _hard_wrap(text: str, max_chars: int) -> list[str]:
-    """Split an over-long sentence at clause marks, then word boundaries."""
+    """Split an over-long sentence at sentence marks, clause marks, then words."""
     out: list[str] = []
     rest = text.strip()
     while len(rest) > max_chars:
         window = rest[: max_chars + 1]
         cut = -1
-        for pattern in (_CLAUSE_END, re.compile(r"\s+")):
+        for pattern in _WRAP_PATTERNS:
             spots = [m.start() for m in pattern.finditer(window)
                      if max_chars // 3 <= m.start() <= max_chars]
             if spots:
@@ -91,16 +109,20 @@ def _hard_wrap(text: str, max_chars: int) -> list[str]:
     return out
 
 
-def _split_for_breeze(text: str, max_chars: int = MAX_PIECE_CHARS) -> list[str]:
+def _split_for_breeze(text: str, max_chars: int | None = None) -> list[str]:
     """Pack whole sentences into pieces of at most ``max_chars``, in order.
 
     Text that already fits is returned as one piece, untouched. Characters are
     never dropped or reordered: joining the pieces with whitespace gives back
-    the original words.
+    the original words. Default size: ``MAX_PIECE_CHARS``, or
+    ``MAX_PIECE_CHARS_CJK`` when at least a third of the text is CJK.
     """
     text = text.strip()
     if not text:
         return []
+    if max_chars is None:
+        cjk = len(_CJK.findall(text))
+        max_chars = MAX_PIECE_CHARS_CJK if cjk * 3 >= len(text) else MAX_PIECE_CHARS
     if len(text) <= max_chars:
         return [text]
     # (sentence, separator after it): a line break stays a line break, so a
@@ -108,7 +130,8 @@ def _split_for_breeze(text: str, max_chars: int = MAX_PIECE_CHARS) -> list[str]:
     sentences: list[tuple[str, str]] = []
     start = 0
     for m in _SENTENCE_END.finditer(text):
-        sep = "\n" if "\n" in m.group() else " "
+        gap = m.group()
+        sep = "\n" if "\n" in gap else (" " if gap != gap.rstrip() else "")
         sentences.append((text[start:m.end()].strip(), sep))
         start = m.end()
     sentences.append((text[start:].strip(), " "))
