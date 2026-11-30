@@ -4,14 +4,17 @@ Voice *design* samples a new speaker every generate() call, so this engine
 locks identity by cloning a short reference clip. Clone calls omit ``instruct``
 so CFG does not double the forward pass.
 
-Matches Qwen LocalTTS: one unsplit generate, stream=True, proportional
-max_tokens (missed-EOS backstop). Silence-squeeze is batch-only.
-mlx-audio's default ``split_pattern="\\n"`` is disabled. Weights:
+Long text is packed into sentence pieces of at most ``MAX_PIECE_CHARS`` and
+each piece is its own generate against the same reference clip (see
+``_split_for_breeze``); a short text is one generate. stream=True, proportional
+max_tokens per piece (missed-EOS backstop). Silence-squeeze is batch-only.
+mlx-audio's default ``split_pattern="\\n"`` is disabled: we split ourselves. Weights:
 https://huggingface.co/mlx-community/Breeze-TTS-2-mlx-4bit
 """
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import wave
@@ -45,6 +48,110 @@ MAX_TOKENS_CEILING = 2048
 TOKENS_PER_SECOND = 12
 BUDGET_MULTIPLIER = 4
 MIN_EST_SECONDS = 8.0
+
+
+# Breeze's backbone window is 2048 positions (trained on 1024, RoPE-stretched).
+# The prompt (reference transcript + reference audio frames + target text) and
+# every generated frame share that window. An 18k-char paste was 4,133 text
+# tokens + 166 reference frames: ~4,350 positions before the first audio frame,
+# so the model lost the clone voice and its place in the text and spoke in a
+# random voice about something else. 400 chars is ~80 text tokens and ~30 s of
+# speech (~375 frames), well inside the trained 1024.
+MAX_PIECE_CHARS = 400
+# Per-piece runaway cap: 1024 frames = 82 s of audio, so reference + text +
+# a missed-EOS runaway still stays inside 2048 positions.
+PIECE_TOKEN_CEILING = 1024
+# Mandarin is read at ~4-5 chars/s, so 400 CJK chars (~90 s) would hit the
+# 82 s cap above. Mostly-CJK text uses 160-char pieces (~35 s).
+MAX_PIECE_CHARS_CJK = 160
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+
+# A sentence ends at:
+# - . ! ? (optional closing quotes/brackets) followed by whitespace and a
+#   non-lowercase start ("(most?) outputs" and "e.g. this" stay whole);
+# - full-width \u3002\uff01\uff1f (optional closers), with or without whitespace, since
+#   Chinese and Japanese put no space after them;
+# - a line break (headings, list items).
+_SENTENCE_END = re.compile(
+    r"(?<=[.!?])[\"')\]\u201d\u2019]*\s+(?=[^a-z])"
+    r"|(?<=[\u3002\uff01\uff1f])[\"')\]\u201d\u2019\u300d\u300f\uff09]*\s*"
+    r"|\n+"
+)
+# Inside an over-long "sentence" (e.g. all-lowercase chat text, where the
+# lookahead above refuses ". lowercase"), prefer any sentence mark, then a
+# clause mark, then a space.
+_WRAP_PATTERNS = (
+    re.compile(r"(?<=[.!?\u3002\uff01\uff1f])\s*"),
+    re.compile(r"(?<=[,;:\u2014\uff0c\uff1b\uff1a\u3001])\s*"),
+    re.compile(r"\s+"),
+)
+
+
+def _hard_wrap(text: str, max_chars: int) -> list[str]:
+    """Split an over-long sentence at sentence marks, clause marks, then words."""
+    out: list[str] = []
+    rest = text.strip()
+    while len(rest) > max_chars:
+        window = rest[: max_chars + 1]
+        cut = -1
+        for pattern in _WRAP_PATTERNS:
+            spots = [m.start() for m in pattern.finditer(window)
+                     if max_chars // 3 <= m.start() <= max_chars]
+            if spots:
+                cut = spots[-1]
+                break
+        if cut <= 0:
+            cut = max_chars  # unspaced text (e.g. CJK): hard cut
+        out.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    if rest:
+        out.append(rest)
+    return out
+
+
+def _split_for_breeze(text: str, max_chars: int | None = None) -> list[str]:
+    """Pack whole sentences into pieces of at most ``max_chars``, in order.
+
+    Text that already fits is returned as one piece, untouched. Characters are
+    never dropped or reordered: joining the pieces with whitespace gives back
+    the original words. Default size: ``MAX_PIECE_CHARS``, or
+    ``MAX_PIECE_CHARS_CJK`` when at least a third of the text is CJK.
+    """
+    text = text.strip()
+    if not text:
+        return []
+    if max_chars is None:
+        cjk = len(_CJK.findall(text))
+        max_chars = MAX_PIECE_CHARS_CJK if cjk * 3 >= len(text) else MAX_PIECE_CHARS
+    if len(text) <= max_chars:
+        return [text]
+    # (sentence, separator after it): a line break stays a line break, so a
+    # heading with no full stop is not read into the next sentence.
+    sentences: list[tuple[str, str]] = []
+    start = 0
+    for m in _SENTENCE_END.finditer(text):
+        gap = m.group()
+        sep = "\n" if "\n" in gap else (" " if gap != gap.rstrip() else "")
+        sentences.append((text[start:m.end()].strip(), sep))
+        start = m.end()
+    sentences.append((text[start:].strip(), " "))
+
+    pieces: list[str] = []
+    current = ""
+    joiner = " "
+    for sentence, sep in sentences:
+        if not sentence:
+            continue
+        parts = [sentence] if len(sentence) <= max_chars else _hard_wrap(sentence, max_chars)
+        for k, part in enumerate(parts):
+            if current and len(current) + 1 + len(part) > max_chars:
+                pieces.append(current)
+                current = ""
+            current = f"{current}{joiner}{part}" if current else part
+            joiner = sep if k == len(parts) - 1 else " "
+    if current:
+        pieces.append(current)
+    return pieces
 
 
 def _token_budget(text: str, ceiling: int = MAX_TOKENS_CEILING) -> int:
@@ -131,11 +238,16 @@ class BreezeTTS:
 
     def _generation_kwargs(self, text: str, voice: str | None = None,
                            streaming_interval: float | None = None,
-                           *, for_lock: bool = False) -> dict | None:
+                           *, for_lock: bool = False,
+                           ref: tuple[str | None, str | None] | None = None,
+                           ) -> dict | None:
+        """``ref`` = (ref_audio, ref_text) captured at the start of a read, so
+        a config reload mid-read cannot change the voice between pieces."""
+        ref_audio, ref_text = ref if ref is not None else (self.ref_audio, self.ref_text)
         speech_text = _prepare_for_speech(text)
         if not speech_text:
             return None
-        cloning = bool(self.ref_audio) and not for_lock
+        cloning = bool(ref_audio) and not for_lock
         kwargs = dict(
             text=speech_text,
             # Design/lock keeps yaml cfg_scale (4). Clone at 1.0 so CFG does
@@ -148,7 +260,7 @@ class BreezeTTS:
             repetition_penalty=self.repetition_penalty,
             max_tokens=_token_budget(
                 speech_text,
-                ceiling=min(self.max_tokens, MAX_TOKENS_CEILING),
+                ceiling=min(self.max_tokens, MAX_TOKENS_CEILING, PIECE_TOKEN_CEILING),
             ),
             seed=self.seed,
             stream=True,
@@ -156,16 +268,17 @@ class BreezeTTS:
                 self.streaming_interval if streaming_interval is None
                 else streaming_interval
             ),
-            # mlx-audio defaults this to "\\n", which restarts a full generate
-            # at every paragraph. Qwen never splits; neither should we.
+            # mlx-audio defaults this to "\\n" plus 600-char pieces that all
+            # share one max_tokens. synthesize_stream splits instead
+            # (_split_for_breeze), so each piece gets its own budget.
             split_pattern=None,
         )
-        if for_lock or not self.ref_audio:
+        if for_lock or not ref_audio:
             kwargs["instruct"] = self.instruct
         else:
-            kwargs["ref_audio"] = self.ref_audio
-            if self.ref_text:
-                kwargs["ref_text"] = self.ref_text
+            kwargs["ref_audio"] = ref_audio
+            if ref_text:
+                kwargs["ref_text"] = ref_text
         # Origin chat may send OpenAI names (nova, alloy). mlx-audio hangs or
         # errors on those; keep only Breeze speaker tags (S0, S1, …).
         if voice:
@@ -213,40 +326,50 @@ class BreezeTTS:
         """Yield mono float32 24 kHz chunks as Breeze generates them.
 
         After the first call, this is voice *clone* against the lock clip.
+        Long text is generated piece by piece (``_split_for_breeze``) so every
+        prompt stays inside Breeze's position window.
         ``voice`` is an optional Breeze speaker tag (e.g. ``S0``).
         """
         if _prepare_for_speech(text) == "":
             return
         self._ensure_model()
         self._ensure_voice_lock()
-        kwargs = self._generation_kwargs(
-            text, voice=voice, streaming_interval=streaming_interval,
-        )
-        if kwargs is None:
-            return
-        print(
-            f"[breeze] generate chars={len(kwargs['text'])} "
-            f"max_tokens={kwargs['max_tokens']} "
-            f"interval={kwargs['streaming_interval']}",
-            flush=True,
-        )
-        t0 = time.monotonic()
-        n = 0
-        for chunk in self._model.generate(**kwargs):
-            audio_np = np.array(chunk.audio, dtype=np.float32).reshape(-1)
-            if audio_np.size == 0:
+        # One voice per read: Option+S pause/resume reloads config.yaml, and a
+        # reload resets ref_audio until the next read re-locks it. Without this
+        # snapshot the remaining pieces would fall back to random design voices.
+        ref = (self.ref_audio, self.ref_text)
+        pieces = _split_for_breeze(_prepare_for_speech(text))
+        total = len(pieces)
+        for i, piece in enumerate(pieces, 1):
+            kwargs = self._generation_kwargs(
+                piece, voice=voice, streaming_interval=streaming_interval,
+                ref=ref,
+            )
+            if kwargs is None:
                 continue
-            n += 1
-            now = time.monotonic()
-            dur = audio_np.size / SAMPLE_RATE
-            rms = float(np.sqrt(np.mean(np.square(audio_np)))) if audio_np.size else 0.0
             print(
-                f"[breeze] chunk#{n} +{dur:.2f}s rms={rms:.4f} "
-                f"wall={now-t0:.1f}s",
+                f"[breeze] generate piece {i}/{total} chars={len(kwargs['text'])} "
+                f"max_tokens={kwargs['max_tokens']} "
+                f"interval={kwargs['streaming_interval']}",
                 flush=True,
             )
-            t0 = now
-            yield audio_np
+            t0 = time.monotonic()
+            n = 0
+            for chunk in self._model.generate(**kwargs):
+                audio_np = np.array(chunk.audio, dtype=np.float32).reshape(-1)
+                if audio_np.size == 0:
+                    continue
+                n += 1
+                now = time.monotonic()
+                dur = audio_np.size / SAMPLE_RATE
+                rms = float(np.sqrt(np.mean(np.square(audio_np))))
+                print(
+                    f"[breeze] piece {i}/{total} chunk#{n} +{dur:.2f}s "
+                    f"rms={rms:.4f} wall={now-t0:.1f}s",
+                    flush=True,
+                )
+                t0 = now
+                yield audio_np
 
     def synthesize_to_array(self, text: str) -> np.ndarray:
         chunks = []
