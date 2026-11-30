@@ -15,6 +15,7 @@ from breeze_tts_engine import (
     MAX_PIECE_CHARS,
     PIECE_TOKEN_CEILING,
     BreezeTTS,
+    _breeze_text,
     _split_for_breeze,
 )
 
@@ -115,7 +116,7 @@ def test_long_text_is_one_generate_per_piece_against_the_same_voice(tmp_path, mo
         assert kw["seed"] == 42
         assert kw["split_pattern"] is None
         assert kw["max_tokens"] <= PIECE_TOKEN_CEILING
-    assert " ".join(kw["text"] for kw in calls).split() == ARTICLE.split()
+    assert " ".join(kw["text"] for kw in calls).split() == _breeze_text(ARTICLE).split()
 
 
 def test_short_text_is_still_a_single_generate(tmp_path, monkeypatch):
