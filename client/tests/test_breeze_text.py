@@ -37,7 +37,7 @@ def test_numbers_and_closers_count_as_terminated():
     text = 'He said "done."\nNext line'
     assert _breeze_text(text) == 'He said "done." Next line'
     # A list number is a bullet only with a space after it: 3.5 stays.
-    assert _breeze_text("3.5 is the ratio\nok") == "3.5 is the ratio. ok"
+    assert _breeze_text("3.5 is the ratio\nOk") == "3.5 is the ratio. Ok"
 
 
 def test_cjk_lines_get_a_full_width_stop_and_no_space():
@@ -95,3 +95,25 @@ def test_model_never_sees_a_line_break(tmp_path, monkeypatch):
     assert len(calls) > 1
     assert not any("\n" in t for t in calls)
     assert "Practices for the everyday. You do not" in " ".join(calls)
+
+
+def test_hard_wrapped_lines_join_without_a_stop():
+    """Review note: a paragraph copied with hard wraps must not get a stop
+    (an audible pause) in the middle of a sentence."""
+    text = ("The quick brown fox jumps over the\nlazy dog, then runs to the\n"
+            "river. A heading follows\nNext Paragraph starts here.")
+    assert _breeze_text(text) == (
+        "The quick brown fox jumps over the lazy dog, then runs to the river. "
+        "A heading follows. Next Paragraph starts here.")
+    assert _breeze_text("well-\nknown fact,\nand more") == "well- known fact, and more"
+
+
+def test_separator_only_text_loads_nothing(monkeypatch):
+    """Review finding: '----' used to load the model (and maybe build the
+    voice lock) and then return silence with a 200."""
+    loaded = []
+    monkeypatch.setattr(BreezeTTS, "_ensure_model", lambda self: loaded.append(1))
+    tts = BreezeTTS({})
+    for text in ("----", "***\n---", "  \n• \n"):
+        assert list(tts.synthesize_stream(text)) == []
+    assert loaded == []

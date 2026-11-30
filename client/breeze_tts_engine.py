@@ -122,13 +122,20 @@ def _breeze_text(text: str) -> str:
         s = line.strip()
         if not s or _SEPARATOR_LINE.match(s):
             continue
+        bullet = bool(_BULLET.match(s))
         s = _BULLET.sub("", s).strip()
         if s:
-            lines.append(s)
+            lines.append((s, bullet))
     out = []
-    for i, s in enumerate(lines):
-        if i < len(lines) - 1 and not _TERMINATED.search(s):
-            s += "。" if _CJK.search(s[-1]) else "."
+    for i, (s, _) in enumerate(lines):
+        nxt, nxt_bullet = lines[i + 1] if i + 1 < len(lines) else ("", False)
+        # A hard-wrapped line (next line starts lowercase and is not a bullet
+        # item, or this one ends in a comma/hyphen) is the same sentence: join
+        # it with no stop.
+        wrapped = bool(nxt) and not nxt_bullet and (
+            nxt[0].islower() or s.endswith((",", "-", "\u2014")))
+        if nxt and not wrapped and not _TERMINATED.search(s):
+            s += "\u3002" if _is_cjk(s[-1]) else "."
         out.append(s)
     joined = ""
     for s in out:
@@ -386,7 +393,8 @@ class BreezeTTS:
         prompt stays inside Breeze's position window.
         ``voice`` is an optional Breeze speaker tag (e.g. ``S0``).
         """
-        if _prepare_for_speech(text) == "":
+        speech_text = _breeze_text(_prepare_for_speech(text))
+        if not speech_text:  # empty, or only separators/bullet marks
             return
         self._ensure_model()
         self._ensure_voice_lock()
@@ -394,7 +402,7 @@ class BreezeTTS:
         # reload resets ref_audio until the next read re-locks it. Without this
         # snapshot the remaining pieces would fall back to random design voices.
         ref = (self.ref_audio, self.ref_text)
-        pieces = _split_for_breeze(_breeze_text(_prepare_for_speech(text)))
+        pieces = _split_for_breeze(speech_text)
         total = len(pieces)
         for i, piece in enumerate(pieces, 1):
             kwargs = self._generation_kwargs(
@@ -442,7 +450,7 @@ class BreezeTTS:
 
     def synthesize_and_play(self, text: str, stop_event=None, pause_event=None,
                             seek=None, started_event=None):
-        speech_text = _prepare_for_speech(text)
+        speech_text = _breeze_text(_prepare_for_speech(text))
         if not speech_text:
             print("No text to speak after cleanup")
             return
