@@ -86,6 +86,57 @@ _WRAP_PATTERNS = (
     re.compile(r"\s+"),
 )
 
+# Ported from the Fish Drama 3 engine (_fish_text / _ABBREVIATION), which met
+# the same problems. Breeze measured: in an 18k-char article read as 53
+# pieces, the only long silences (2.3-2.9 s, pieces 5/47/49) sat at line
+# breaks, above all after headings with no full stop ("Practices for the
+# everyday"). So text is read as one line of prose: lines are joined with
+# spaces, a line without end punctuation (heading, bullet) gets a stop so it
+# is still read as its own sentence, and separator lines (----) and bullet
+# markers are dropped.
+_SEPARATOR_LINE = re.compile(r"^[\s\-_=*~#•·—–]+$")
+_BULLET = re.compile(r"^(?:[-•·*–—]+|\d{1,3}[.)])\s+")
+_TERMINATED = re.compile(
+    r"[.!?;:…。！？；：][\"'”’)\]」』）]*$"
+)
+# A period after these is not a sentence end, so a piece never ends at
+# "Dr." with "Jones" starting the next one.
+_ABBREVIATION = re.compile(
+    r"(?:^|[\s(])(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|Mt|Inc|Ltd|Co|Corp|vs|etc|approx"
+    r"|No|Fig|[A-Za-z]|(?:[A-Za-z]\.)+[A-Za-z])\.[\"')\]”’]*$"
+)
+# Two or more spelled letters then a period ("I R E N.") do end a sentence:
+# the lone-letter initial rule above must not swallow them.
+_SPELLED_LETTERS = re.compile(r"(?:^|\s)[A-Za-z] [A-Za-z]\.[\"')\]”’]*$")
+
+
+def _is_cjk(char: str) -> bool:
+    """A CJK character or full-width punctuation (。 is outside ``_CJK``)."""
+    return bool(_CJK.match(char)) or "　" <= char <= "〿" or "＀" <= char <= "￯"
+
+
+def _breeze_text(text: str) -> str:
+    """One line of prose: no line breaks, headings and bullets end in a stop."""
+    lines = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or _SEPARATOR_LINE.match(s):
+            continue
+        s = _BULLET.sub("", s).strip()
+        if s:
+            lines.append(s)
+    out = []
+    for i, s in enumerate(lines):
+        if i < len(lines) - 1 and not _TERMINATED.search(s):
+            s += "。" if _CJK.search(s[-1]) else "."
+        out.append(s)
+    joined = ""
+    for s in out:
+        # CJK sentences take no space between them.
+        glue = "" if joined and _is_cjk(joined[-1]) and _is_cjk(s[0]) else " "
+        joined = f"{joined}{glue}{s}" if joined else s
+    return re.sub(r"[ \t]+", " ", joined).strip()
+
 
 def _hard_wrap(text: str, max_chars: int) -> list[str]:
     """Split an over-long sentence at sentence marks, clause marks, then words."""
@@ -130,6 +181,11 @@ def _split_for_breeze(text: str, max_chars: int | None = None) -> list[str]:
     sentences: list[tuple[str, str]] = []
     start = 0
     for m in _SENTENCE_END.finditer(text):
+        so_far = text[start:m.start()]
+        if (_ABBREVIATION.search(so_far.rstrip())
+                and not _SPELLED_LETTERS.search(so_far.rstrip())
+                and "\n" not in m.group()):
+            continue  # "Dr. Jones": the sentence runs on
         gap = m.group()
         sep = "\n" if "\n" in gap else (" " if gap != gap.rstrip() else "")
         sentences.append((text[start:m.end()].strip(), sep))
@@ -338,7 +394,7 @@ class BreezeTTS:
         # reload resets ref_audio until the next read re-locks it. Without this
         # snapshot the remaining pieces would fall back to random design voices.
         ref = (self.ref_audio, self.ref_text)
-        pieces = _split_for_breeze(_prepare_for_speech(text))
+        pieces = _split_for_breeze(_breeze_text(_prepare_for_speech(text)))
         total = len(pieces)
         for i, piece in enumerate(pieces, 1):
             kwargs = self._generation_kwargs(
