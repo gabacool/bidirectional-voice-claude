@@ -157,10 +157,6 @@ class AudioTape:
 PLAY_PRIME_SAMPLES = 48000  # 2.0s at 24 kHz
 PLAY_MIN_REALTIME = 1.2     # audio_sec / wall_sec; below this, wait for EOS
 PLAY_MAX_WAIT_S = 4.5       # never block Option+S longer than this when audio exists
-# Breeze 4-bit cannot outrun the speaker. Hold ~15s of PCM (or EOS on a
-# shorter clip) before playback so a short utterance is not 斷點. Vireo/Qwen
-# keep the 2s/4.5s defaults above.
-BREEZE_PLAY_PRIME_SAMPLES = 18 * 24000  # 15.0s at 24 kHz
 
 
 def _play_tape(tape: AudioTape, producer_thread: threading.Thread, gen_error: list,
@@ -174,10 +170,11 @@ def _play_tape(tape: AudioTape, producer_thread: threading.Thread, gen_error: li
     tape.finish(); this loop only talks to the audio device (PortAudio /
     CoreAudio are not thread-safe).
 
-    Default (Vireo/Qwen): wait until generation is done, *or* until we
+    Default (Breeze/Vireo/Qwen): wait until generation is done, *or* until we
     have a 2s prime and are clearly faster than realtime, *or* until
-    ``PLAY_MAX_WAIT_S``. Breeze passes a 15s prime and ``max_wait_s=None`` so
-    a short clip is fully generated before the speaker opens.
+    ``PLAY_MAX_WAIT_S``. Breeze used a 15s prime while it ran on the old 4-bit
+    build, which was slower than realtime; the Gust real-time build (RTF ~0.6)
+    uses these defaults. Fish passes its own ~0.5s prime.
     """
     # 0.1s at 24kHz. We write in small sub-chunks and poll stop_event
     # between them so an interrupt is honored within ~100ms WITHOUT ever

@@ -62,7 +62,6 @@ import numpy as np
 import yaml
 
 from tts_client import (
-    BREEZE_PLAY_PRIME_SAMPLES,
     SeekControl,
     create_local_tts,
     replace_or_reconfigure_tts,
@@ -319,8 +318,8 @@ def parse_speech_request(body: bytes) -> tuple[dict | None, str | None]:
     if not text:
         return None, "missing required 'input' field"
     response_format = data.get('response_format', 'wav')
-    if response_format not in ('wav', 'pcm'):
-        return None, "response_format must be 'wav' or 'pcm'"
+    if response_format not in ('wav', 'pcm', 'mp3'):
+        return None, "response_format must be 'wav', 'pcm', or 'mp3'"
     voice = data.get('voice')
     if voice is not None and not isinstance(voice, str):
         return None, "voice must be a string"
@@ -371,45 +370,6 @@ class _GeneratorError:
 
 # Distinct end-of-stream marker put on the queue when the producer finishes.
 _STREAM_SENTINEL = object()
-# Origin's per-read timeout is 30s. Hold Breeze body bytes until 15s of audio
-# (or EOS), but start draining by ~22s wall so the first body byte still lands
-# inside that budget after clone prefill.
-BREEZE_SPEECH_PRIME_MAX_WAIT_S = 22.0
-
-
-def prime_chunks(
-    chunks: Iterator[np.ndarray],
-    prime_samples: int,
-    *,
-    max_wait_s: float | None = None,
-    clock_fn=None,
-) -> Iterator[np.ndarray]:
-    """Hold PCM until ``prime_samples`` (or source EOF), then yield the buffer.
-
-    Breeze is slower than realtime. Origin plays bytes as they arrive, so a
-    short clip hitch-steps unless the first body byte waits for the whole
-    utterance (or a 15s cushion on a long one). HTTP headers must already be
-    on the wire — this only delays the body.
-    """
-    if prime_samples <= 0:
-        yield from chunks
-        return
-    clock = clock_fn or time.monotonic
-    t0 = clock()
-    buf: list[np.ndarray] = []
-    n = 0
-    src = iter(chunks)
-    for chunk in src:
-        buf.append(chunk)
-        n += int(np.asarray(chunk).size)
-        if n >= prime_samples:
-            break
-        if max_wait_s is not None and clock() - t0 >= max_wait_s:
-            break
-    yield from buf
-    yield from src
-
-
 def run_generator_on(
     executor: ThreadPoolExecutor,
     gen_factory: Callable[[], Iterator[np.ndarray]],
@@ -763,6 +723,13 @@ class VoiceAPIHandler(BaseHTTPRequestHandler):
         voice = params['voice']
         fmt = params['response_format']
 
+        if fmt == 'mp3':
+            # Client hardcodes MP3 (e.g. the Hermes desktop voice-conversation
+            # TTS rung): buffer the full utterance and transcode to MP3. Keeps
+            # the streaming wav/pcm path below untouched.
+            self._handle_speech_mp3(text, voice)
+            return
+
         # The model runs on the TTS inference thread; this handler thread owns
         # the socket. run_generator_on bridges the two: chunks are pumped on the
         # inference thread and handed here through a small bounded queue, and
@@ -784,14 +751,7 @@ class VoiceAPIHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
             try:
-                engine = getattr(self.server.tts, 'engine', '')
                 primed = stream
-                if engine == 'breeze':
-                    primed = prime_chunks(
-                        stream,
-                        BREEZE_PLAY_PRIME_SAMPLES,
-                        max_wait_s=BREEZE_SPEECH_PRIME_MAX_WAIT_S,
-                    )
                 first = None
                 for chunk in primed:
                     first = chunk
@@ -817,6 +777,67 @@ class VoiceAPIHandler(BaseHTTPRequestHandler):
         finally:
             # Stop the producer (aborts generation if we exited early) and join it.
             stream.close()
+
+    def _handle_speech_mp3(self, text: str, voice) -> None:
+        """Serve ``/v1/audio/speech`` with ``response_format: 'mp3'``.
+
+        Additive path for clients that hardcode MP3 (the Hermes desktop
+        voice-conversation TTS rung requests ``response_format: 'mp3'`` and this
+        server otherwise only emits wav/pcm, so the desktop got a 400 and played
+        silence). Synthesize the whole utterance in memory, transcode to MP3 via
+        ffmpeg, then send a complete ``audio/mpeg`` body. The streaming wav/pcm
+        path in ``_handle_speech`` is unchanged.
+        """
+        try:
+            stream = run_generator_on(
+                self.server.tts_executor,
+                lambda: self.server.tts.synthesize_stream(
+                    text, voice=voice, streaming_interval=SPEECH_STREAMING_INTERVAL),
+            )
+            try:
+                chunks = [c for c in stream if c is not None and len(c)]
+            finally:
+                stream.close()
+            if not chunks:
+                self._respond_json(
+                    500, error_body("no audio generated", openai_shape=True))
+                return
+            audio = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+            wav_bytes = pcm_to_wav_bytes(audio, TTS_SAMPLE_RATE)
+            with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as wf:
+                wf.write(wav_bytes)
+                wav_path = wf.name
+            mp3_path = wav_path + '.mp3'
+            try:
+                proc = subprocess.run(
+                    ['ffmpeg', '-y', '-i', wav_path, '-codec:a', 'libmp3lame',
+                     '-qscale:a', '4', mp3_path],
+                    capture_output=True, timeout=180)
+                if proc.returncode != 0:
+                    tail = proc.stderr.decode(errors='replace')[-300:]
+                    raise RuntimeError(f"ffmpeg mp3 encode failed: {tail}")
+                with open(mp3_path, 'rb') as mf:
+                    data = mf.read()
+            finally:
+                for path in (wav_path, mp3_path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            self.send_response(200)
+            self.send_header('Content-Type', 'audio/mpeg')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+            print(f"[speech] served mp3 chars={len(text)} bytes={len(data)}",
+                  flush=True)
+        except Exception as e:
+            print(f"[speech] mp3 error: {e}", file=sys.stderr, flush=True)
+            try:
+                self._respond_json(500, error_body(str(e), openai_shape=True))
+            except Exception:
+                pass
 
     def _reload_config_or_respond(self) -> bool:
         """Reload config.yaml; on failure answer 500 with the error, return False."""

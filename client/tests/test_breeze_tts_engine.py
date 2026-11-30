@@ -24,11 +24,11 @@ def _write_silence_wav(path: Path, seconds: float = 0.05, sr: int = 24000) -> No
         w.writeframes(np.zeros(n, dtype=np.int16).tobytes())
 
 
-def test_defaults_are_mlx_4bit_with_locked_clone():
+def test_defaults_are_gust_realtime_with_locked_clone():
     tts = BreezeTTS({})
     assert tts.engine == "breeze"
     assert tts.model_name == DEFAULT_MODEL
-    assert DEFAULT_MODEL.endswith("Breeze-TTS-2-mlx-4bit")
+    assert DEFAULT_MODEL == "Shoof/Gust-Breeze-TTS-2-MLX-Realtime"
     assert tts.instruct == DEFAULT_INSTRUCT
     assert tts.cfg_scale == 4.0
     assert tts.seed == 42
@@ -246,8 +246,9 @@ def test_synthesize_and_play_appends_unsqueezed_chunks(tmp_path, monkeypatch):
     assert appended[0].size == silent.size
 
 
-def test_synthesize_and_play_primes_fifteen_seconds(tmp_path, monkeypatch):
-    """Option+S must tell the player to hold ~15s (or EOS) for Breeze."""
+def test_synthesize_and_play_uses_default_playback_prime(tmp_path, monkeypatch):
+    """The Gust real-time build outruns the speaker (RTF ~0.6), so Option+S
+    starts on the shared 2s/4.5s defaults instead of holding 15s of audio."""
     lock = tmp_path / "lock.wav"
     _write_silence_wav(lock)
     captured = {}
@@ -265,9 +266,9 @@ def test_synthesize_and_play_primes_fifteen_seconds(tmp_path, monkeypatch):
     tts._model = FakeModel()
     monkeypatch.setattr(BreezeTTS, "_ensure_model", lambda self: None)
     tts.synthesize_and_play("Hello there friend.")
-    assert captured.get("prime_samples") == 15 * 24000
-    assert captured.get("max_wait_s") is None
-    assert captured.get("min_realtime") == 0.0
+    assert "prime_samples" not in captured
+    assert "max_wait_s" not in captured
+    assert "min_realtime" not in captured
 
 
 def test_synthesize_and_play_generates_on_caller_thread(tmp_path, monkeypatch):
