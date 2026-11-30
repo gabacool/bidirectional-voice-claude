@@ -1,4 +1,4 @@
-"""Breeze TTS 2 via mlx-audio — duck-typed to LocalTTS.
+"""Breeze TTS 2 (Gust realtime checkpoint) via mlx-audio — duck-typed to LocalTTS.
 
 Voice *design* samples a new speaker every generate() call, so this engine
 locks identity by cloning a short reference clip. Clone calls omit ``instruct``
@@ -9,7 +9,9 @@ each piece is its own generate against the same reference clip (see
 ``_split_for_breeze``); a short text is one generate. stream=True, proportional
 max_tokens per piece (missed-EOS backstop). Silence-squeeze is batch-only.
 mlx-audio's default ``split_pattern="\\n"`` is disabled: we split ourselves. Weights:
-https://huggingface.co/mlx-community/Breeze-TTS-2-mlx-4bit
+https://huggingface.co/Shoof/Gust-Breeze-TTS-2-MLX-Realtime
+(unofficial, BreezeBlue non-commercial license; backbone bf16 + int8 depth
+decoder, the real-time build).
 """
 
 from __future__ import annotations
@@ -25,13 +27,12 @@ import numpy as np
 
 from tts_client import (
     AudioTape,
-    BREEZE_PLAY_PRIME_SAMPLES,
     _play_tape,
     _prepare_for_speech,
     _squeeze_silence,
 )
 
-DEFAULT_MODEL = "mlx-community/Breeze-TTS-2-mlx-4bit"
+DEFAULT_MODEL = "Shoof/Gust-Breeze-TTS-2-MLX-Realtime"
 DEFAULT_INSTRUCT = (
     "A warm, thoughtful young American woman with a clear voice "
     "and a sexy, reflective delivery."
@@ -48,6 +49,8 @@ MAX_TOKENS_CEILING = 2048
 TOKENS_PER_SECOND = 12
 BUDGET_MULTIPLIER = 4
 MIN_EST_SECONDS = 8.0
+# MLX buffer cache cap, same value the Gust server uses (BREEZE_MLX_CACHE_GB=1).
+CACHE_LIMIT_BYTES = 1 << 30
 
 
 # Breeze's backbone window is 2048 positions (trained on 1024, RoPE-stretched).
@@ -239,7 +242,7 @@ def _cache_reference_encoder(model) -> None:
 
 
 class BreezeTTS:
-    """On-device Breeze TTS 2 (MLX 4-bit by default)."""
+    """On-device Breeze TTS 2 (Gust MLX realtime checkpoint)."""
 
     engine = "breeze"
 
@@ -273,7 +276,7 @@ class BreezeTTS:
         self.top_p = config.get("tts_top_p", 1.0)
         self.repetition_penalty = config.get("tts_repetition_penalty", 1.0)
         self.max_tokens = int(config.get("tts_max_tokens", MAX_TOKENS_CEILING))
-        self.streaming_interval = config.get("tts_streaming_interval", 1.0)
+        self.streaming_interval = config.get("tts_streaming_interval", 0.1)
         self.speed = config.get("tts_speed", 1.0)
         self.seek_seconds = config.get("tts_seek_seconds", 15)
         self.max_pause = config.get("tts_max_pause_seconds", 0.2)
@@ -285,8 +288,8 @@ class BreezeTTS:
             from mlx_audio.tts.utils import load_model
         except ImportError as e:
             raise RuntimeError(
-                "Breeze TTS needs mlx-audio>=0.5.4 (breeze_tts module). "
-                "pip install -U 'mlx-audio>=0.5.4'"
+                "Breeze TTS needs mlx-audio>=0.5.9 (breeze_tts module). "
+                "pip install -U 'mlx-audio>=0.5.9'"
             ) from e
         print(f"Loading TTS model: {self.model_name}...", flush=True)
         self._model = load_model(self.model_name)
@@ -295,6 +298,12 @@ class BreezeTTS:
                 f"{self.model_name} loaded but has no generate() — "
                 "mlx-audio is too old for Breeze TTS 2"
             )
+        try:
+            import mlx.core as mx
+
+            mx.set_cache_limit(CACHE_LIMIT_BYTES)
+        except Exception:
+            pass
         print("TTS model loaded", flush=True)
         _cache_reference_encoder(self._model)
         self._ensure_voice_lock()
@@ -314,8 +323,7 @@ class BreezeTTS:
         kwargs = dict(
             text=speech_text,
             # Design/lock keeps yaml cfg_scale (4). Clone at 1.0 so CFG does
-            # not double the forward pass — Origin's 30s header-stage timeout
-            # otherwise becomes "voice service unreachable".
+            # not double the forward pass.
             cfg_scale=1.0 if cloning else self.cfg_scale,
             temperature=self.temperature,
             top_k=self.top_k,
@@ -466,9 +474,6 @@ class BreezeTTS:
             args=(tape, None, gen_error, stop_event, pause_event, seek),
             kwargs={
                 "started_event": started_event,
-                "prime_samples": BREEZE_PLAY_PRIME_SAMPLES,
-                "max_wait_s": None,
-                "min_realtime": 0.0,
             },
             daemon=True,
         )

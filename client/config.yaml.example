@@ -33,7 +33,8 @@ local:
   tts_seek_seconds: 15              # Option+< / Option+> step while speaking
   tts_max_pause_seconds: 0.2        # Cap inter-sentence silence on the batch path (0 = off)
 
-  # Active TTS engine: qwen | breeze | vireo | fish
+  # Active TTS engine: qwen | breeze | vireo | fish  (switch here; the
+  # running voice API picks it up on the next request, no restart)
   tts_engine: fish
 
   # --- qwen (on-device Qwen3-TTS via mlx-audio) ---
@@ -54,21 +55,23 @@ local:
     max_tokens: 4096                # ~12.5 tokens/s of audio; ceiling is 32768
     streaming_interval: 2.0         # seconds of audio per chunk
 
-  # --- breeze (on-device Breeze TTS 2 via mlx-audio, ~3GB). Research/non-commercial. ---
-  # Slower than realtime on this Mac. Auto-builds client/voices/breeze_lock.wav
-  # from instruct, then clones it. Optional ref_audio + ref_text skips the lock.
+  # --- breeze (on-device Breeze TTS 2 via mlx-audio, ~7GB). Research/non-commercial. ---
+  # Real-time build: Gust-Breeze-TTS-2-MLX-Realtime (backbone bf16 + int8
+  # depth decoder; first audio in ~0.2 s, RTF ~0.6 on M4 Pro). Needs
+  # mlx-audio>=0.5.9. Long text is read as sentence pieces of <=400 chars so
+  # every prompt fits the model's 2048-position window.
+  # Auto-builds client/voices/breeze_lock.wav from instruct, then clones it.
+  # Optional ref_audio + ref_text clones your own clip instead (BOTH keys: the
+  # exact transcript of that clip; ~5-15 s, mono, quiet room).
   breeze:
-    model: "mlx-community/Breeze-TTS-2-mlx-4bit"
-    # model: "mlx-community/Breeze-TTS-2-mlx-8bit"
-    # model: "mlx-community/Breeze-TTS-2-mlx"
+    model: "Shoof/Gust-Breeze-TTS-2-MLX-Realtime"
     instruct: "A warm, thoughtful young American woman with a clear voice."
-    cfg_scale: 4                    # lock-clip design strength
+    temperature: 0.9
+    top_k: 50
+    top_p: 1.0
+    cfg_scale: 4                    # lock-clip design strength (clone uses 1.0)
     seed: 42
-    # Clone a wav instead of the auto lock. BOTH keys are required: mlx-audio
-    # raises if ref_audio is set without the exact transcript of that clip.
-    # ~5–15s, mono, quiet room. Uncomment both, or leave both commented.
-    # ref_audio: "/Users/gabagool/Git/nvidia_parakeet/client/voices/breeze_lock.wav"
-    # ref_text: "Hello. This is a calm American woman speaking clearly, like a podcast host."
+    streaming_interval: 0.1         # seconds of audio per streamed chunk
     # ref_audio: "/Users/gabagool/Git/nvidia_parakeet/client/voices/my_voice.wav"
     # ref_text: "The exact sentence you spoke in that recording."
 

@@ -355,10 +355,18 @@ def test_parse_speech_request_whitespace_input() -> None:
 
 
 def test_parse_speech_request_bad_response_format() -> None:
-    body = json.dumps({"input": "hi", "response_format": "mp3"}).encode()
+    body = json.dumps({"input": "hi", "response_format": "flac"}).encode()
     params, err = voice_api.parse_speech_request(body)
     assert params is None
     assert err and "response_format" in err
+
+
+def test_parse_speech_request_accepts_mp3() -> None:
+    body = json.dumps({"input": "hi", "response_format": "mp3"}).encode()
+    params, err = voice_api.parse_speech_request(body)
+    assert params is not None
+    assert err is None
+    assert params["response_format"] == "mp3"
 
 
 def test_parse_speech_request_malformed_json() -> None:
@@ -438,87 +446,6 @@ def test_speech_sends_headers_before_first_audio_chunk() -> None:
     finally:
         server.shutdown()
         executor.shutdown(wait=False)
-
-
-def test_prime_chunks_holds_until_eos_when_clip_is_short() -> None:
-    """A 0.3s clip must not leak the first chunk before the generator ends."""
-    chunks = [
-        np.ones(2400, dtype=np.float32),
-        np.ones(2400, dtype=np.float32),
-        np.ones(2400, dtype=np.float32),
-    ]
-    got = list(voice_api.prime_chunks(iter(chunks), prime_samples=15 * 24000))
-    assert len(got) == 3
-    assert all(g.size == 2400 for g in got)
-
-
-def test_prime_chunks_releases_after_fifteen_seconds() -> None:
-    def gen():
-        for i in range(40):
-            yield np.full(24000, float(i), dtype=np.float32)  # 1s each
-
-    it = voice_api.prime_chunks(gen(), prime_samples=15 * 24000)
-    first = next(it)
-    assert first[0] == 0.0
-    rest = list(it)
-    assert len(rest) == 39
-
-
-class _StagedFakeTTS:
-    """Three 0.1s chunks, 0.15s apart — a short Breeze clip stand-in."""
-
-    engine = "breeze"
-    speaker = "lock"
-
-    def synthesize_stream(self, text, voice=None, streaming_interval=None):
-        del text, voice, streaming_interval
-        for _ in range(3):
-            time.sleep(0.15)
-            yield np.full(2400, 0.1, dtype=np.float32)
-
-
-def test_speech_breeze_holds_body_until_short_clip_done() -> None:
-    """Origin plays PCM as it arrives. For Breeze, first body byte must wait
-    until the short clip is fully generated (or 15s of audio), or the player
-    hitch-steps even a 0.3s utterance."""
-    server, port, executor = _serve_speech(_StagedFakeTTS())
-    try:
-        payload = json.dumps(
-            {"input": "Hello there.", "response_format": "pcm"}
-        ).encode()
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
-        t0 = time.monotonic()
-        conn.request(
-            "POST",
-            "/v1/audio/speech",
-            body=payload,
-            headers={"Content-Type": "application/json"},
-        )
-        resp = conn.getresponse()
-        header_s = time.monotonic() - t0
-        assert resp.status == 200
-        assert header_s < 0.4, f"headers stalled {header_s:.2f}s"
-        first = resp.read(1)
-        ttfb = time.monotonic() - t0
-        rest = resp.read()
-        assert len(first + rest) == 3 * 2400 * 2
-        # Without a 15s/EOS prime, the first PCM byte leaves after chunk 1
-        # (~0.15s) and Origin's player hitch-steps. Hold until the short clip
-        # is done (~0.45s).
-        assert ttfb >= 0.40, f"first body byte at {ttfb:.2f}s, clip still generating"
-    finally:
-        server.shutdown()
-        executor.shutdown(wait=False)
-
-
-# --------------------------------------------------------------------------- #
-# Live integration tests — /v1/audio/speech against the running service.
-# --------------------------------------------------------------------------- #
-_SPEECH_TEXT = (
-    "This is the first sentence for a streaming speech test. "
-    "Here is a second sentence so the model keeps generating. "
-    "And a third sentence makes sure the response spans several chunks."
-)
 
 
 def _post_json_stream(url: str, obj: dict, timeout: int = 120):
