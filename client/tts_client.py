@@ -611,7 +611,7 @@ class LocalTTS:
         return _squeeze_silence(np.concatenate(chunks), max_gap_s=self.max_pause)
 
     def synthesize_and_play(self, text: str, stop_event=None, pause_event=None,
-                            seek=None, started_event=None):
+                            seek=None, started_event=None, detach=False):
         """Synthesize text to speech and play it, streaming chunks as they generate.
 
         pause_event (optional threading.Event): when SET, playback pauses (audio
@@ -622,6 +622,9 @@ class LocalTTS:
         playback position — negative rewinds, positive fast-forwards. Rewinds
         reach back to the start (full audio is retained); forwards are capped at
         whatever has been generated so far.
+
+        detach: return a ``wait()`` callable once generation ends instead of
+        blocking until playback ends (voice_api uses it to free the TTS thread).
         """
         self._ensure_model()
 
@@ -668,8 +671,34 @@ class LocalTTS:
 
         t = threading.Thread(target=producer, daemon=True)
         t.start()
-        _play_tape(tape, t, gen_error, stop_event, pause_event, seek,
-                   started_event=started_event)
+        if not detach:
+            _play_tape(tape, t, gen_error, stop_event, pause_event, seek,
+                       started_event=started_event)
+            return None
+        # Detached: play on a side thread and return once generation ends, so
+        # the caller's TTS infer thread is free while the tail plays. A pause
+        # during generation still holds the producer (no GPU work while paused).
+        play_error: list = [None]
+
+        def play() -> None:
+            # _play_tape re-raises generation errors; keep them for wait() so
+            # they reach the caller (a 500) instead of dying on this thread.
+            try:
+                _play_tape(tape, t, gen_error, stop_event, pause_event, seek,
+                           started_event=started_event)
+            except BaseException as e:
+                play_error[0] = e
+
+        play_t = threading.Thread(target=play, daemon=True)
+        play_t.start()
+        t.join()
+
+        def wait() -> None:
+            play_t.join()
+            if play_error[0] is not None:
+                raise play_error[0]
+
+        return wait
 
 
 class TTSClient:
