@@ -991,7 +991,7 @@ class FishTTS:
         return np.concatenate(chunks)
 
     def synthesize_and_play(self, text: str, stop_event=None, pause_event=None,
-                            seek=None, started_event=None):
+                            seek=None, started_event=None, detach=False):
         speech_text = _prepare_for_speech(text)
         if not speech_text:
             print("No text to speak after cleanup")
@@ -1023,8 +1023,16 @@ class FishTTS:
             gen_error[0] = e
         finally:
             tape.finish()
-        play_t.join()
-        if gen_error[0] is not None and not (
-            stop_event is not None and stop_event.is_set()
-        ):
-            raise gen_error[0]
+
+        def wait() -> None:
+            play_t.join()
+            if gen_error[0] is not None and not (
+                stop_event is not None and stop_event.is_set()
+            ):
+                raise gen_error[0]
+
+        if detach:
+            # Generation is done: hand playback back to the caller so the TTS
+            # infer thread is free while the clip plays (or sits paused).
+            return wait
+        wait()

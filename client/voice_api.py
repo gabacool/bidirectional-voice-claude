@@ -551,15 +551,23 @@ class VoiceAPIHandler(BaseHTTPRequestHandler):
             self.server.seek.pop()
             self.server.playing.set()
             try:
-                # Qwen must generate on the TTS infer thread (mlx stream affinity).
-                self.server.tts_executor.submit(
+                # Generate on the TTS infer thread (mlx stream affinity), but
+                # wait for playback HERE: the engine returns once generation
+                # ends, so a playing or paused Option+S no longer holds the
+                # single infer thread and /v1/audio/speech (voice chat, mp3)
+                # is not starved behind it. speak_lock and `playing` stay held
+                # until playback ends, so pause/resume/seek/stop are unchanged.
+                wait = self.server.tts_executor.submit(
                     self.server.tts.synthesize_and_play,
                     text,
                     self.server.stop_event,
                     self.server.pause_event,
                     self.server.seek,
                     self.server.audible,
+                    detach=True,
                 ).result()
+                if wait is not None:
+                    wait()
                 self._respond_text(200, 'ok')
             except Exception as e:
                 print(f"TTS error: {e}", file=sys.stderr, flush=True)
