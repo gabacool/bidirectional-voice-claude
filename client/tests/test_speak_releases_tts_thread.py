@@ -199,3 +199,38 @@ def test_stop_still_ends_a_paused_option_s(api):
     t.join(5)
     assert out["resp"] == (200, b"ok")
     assert not server.playing.is_set() and not server.pause_event.is_set()
+
+
+# --------------------------------------------------------------------------
+# Qwen (LocalTTS): plays on a side thread when detached; errors must still
+# reach wait() so /speak answers 500, not 200 (review finding on PR #32).
+# --------------------------------------------------------------------------
+
+class _FakeOut:
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+    def write(self, x): pass
+    def stop(self): pass
+    def start(self): pass
+
+
+@pytest.mark.parametrize("fail_at", ["first-chunk", "mid-gen"])
+def test_qwen_detach_wait_reraises_generation_error(monkeypatch, fail_at):
+    import tts_client
+
+    class Model:
+        def generate_custom_voice(self, **kw):
+            if fail_at == "mid-gen":
+                yield type("C", (), {"audio": np.ones(4800, dtype=np.float32)})()
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(tts_client.sd, "OutputStream", lambda *a, **k: _FakeOut())
+    monkeypatch.setattr(tts_client.sd, "sleep", lambda ms: time.sleep(ms / 50000))
+    tts = tts_client.LocalTTS({})
+    tts._model = Model()
+    monkeypatch.setattr(tts, "_ensure_model", lambda: None)
+    wait = tts.synthesize_and_play(
+        "Hello there my friend.", stop_event=threading.Event(),
+        pause_event=threading.Event(), started_event=threading.Event(), detach=True)
+    with pytest.raises(RuntimeError, match="boom"):
+        wait()

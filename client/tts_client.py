@@ -678,17 +678,25 @@ class LocalTTS:
         # Detached: play on a side thread and return once generation ends, so
         # the caller's TTS infer thread is free while the tail plays. A pause
         # during generation still holds the producer (no GPU work while paused).
-        play_t = threading.Thread(
-            target=_play_tape,
-            args=(tape, t, gen_error, stop_event, pause_event, seek),
-            kwargs={"started_event": started_event},
-            daemon=True,
-        )
+        play_error: list = [None]
+
+        def play() -> None:
+            # _play_tape re-raises generation errors; keep them for wait() so
+            # they reach the caller (a 500) instead of dying on this thread.
+            try:
+                _play_tape(tape, t, gen_error, stop_event, pause_event, seek,
+                           started_event=started_event)
+            except BaseException as e:
+                play_error[0] = e
+
+        play_t = threading.Thread(target=play, daemon=True)
         play_t.start()
         t.join()
 
         def wait() -> None:
             play_t.join()
+            if play_error[0] is not None:
+                raise play_error[0]
 
         return wait
 
