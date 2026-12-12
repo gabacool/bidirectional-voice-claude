@@ -178,6 +178,8 @@ LAN routes (unchanged — Origin / Hermes / `agent_voice`):
 |--------|------|-------|--------|
 | POST | `/transcribe` | `multipart/form-data`, field `audio` | JSON `{"text": "..."}` |
 | POST | `/v1/audio/transcriptions` | OpenAI shape, field `file` | JSON `{"text": "..."}` |
+| POST | `/v1/audio/transcriptions` + `response_format=verbose_json` + `timestamp_granularities[]=word` | OpenAI shape, field `file` | JSON `{"text", "language", "duration", "words": [{"word","start","end"}]}`; if the aligner fails, `"words": []` + `"warning"` (HTTP 200) |
+| POST | `/v1/audio/warmup` | none | JSON `{"ok": true}` once the ASR model and the aligner are loaded (idempotent) |
 | POST | `/synthesize` | JSON `{"text": "..."}` | WAV, 24kHz mono 16-bit |
 | POST | `/v1/audio/speech` | JSON `{"input": "...", "voice"?, "response_format": "pcm"\|"wav"}` | streamed 24kHz PCM/WAV |
 | GET | `/health` | — | `ok tts=… voice=…` |
