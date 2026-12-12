@@ -11,7 +11,7 @@ backend: local
 # Audio settings
 sample_rate: 16000       # Must match model expectation
 chunk_duration: 0.1      # Send audio every 100ms
-max_record_seconds: 120  # Hard cap; recording auto-stops after this many seconds
+max_record_seconds: 7200  # Backstop only: records until the next Option+V; auto-stops after this (0 = never)
 
 # Origin backend - GPU server over network
 origin:
