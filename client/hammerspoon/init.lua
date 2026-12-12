@@ -8,6 +8,10 @@ local voiceScriptsPath = "/Users/gabagool/Git/nvidia_parakeet/client/scripts"
 local voiceRecording = false
 local menubarItem = nil
 local recordingTask = nil
+-- Must stay referenced: an hs.task nothing points at can be garbage-collected
+-- before it exits, and then its callback (the paste) never runs. The stop task
+-- lives as long as transcription takes, so long dictations lost their text.
+local stopTask = nil
 
 -- Toggle voice recording with Option+V
 hs.hotkey.bind({"alt"}, "v", function()
@@ -17,9 +21,13 @@ hs.hotkey.bind({"alt"}, "v", function()
 
         -- Send stop signal. stdout is exactly the transcription; paste it.
         local stopScript = voiceScriptsPath .. "/stop_voice.sh"
-        hs.task.new("/bin/bash", function(exitCode, stdOut, stdErr)
+        stopTask = hs.task.new("/bin/bash", function(exitCode, stdOut, stdErr)
+            stopTask = nil
             local text = (stdOut or ""):gsub("^%s+", ""):gsub("%s+$", "")
-            if text ~= "" then
+            print("Voice stop finished: exit " .. tostring(exitCode) .. ", " .. #text .. " bytes")
+            if text == "" then
+                hs.notify.new({title="Voice Input", informativeText="No text transcribed (see /tmp/parakeet_voice.log)"}):send()
+            else
                 -- Paste via clipboard but preserve the user's existing clipboard
                 local saved = hs.pasteboard.getContents()
                 hs.pasteboard.setContents(text)
@@ -28,7 +36,8 @@ hs.hotkey.bind({"alt"}, "v", function()
                     if saved ~= nil then hs.pasteboard.setContents(saved) end
                 end)
             end
-        end, {stopScript}):start()
+        end, {stopScript})
+        stopTask:start()
 
         -- Remove menubar indicator
         if menubarItem then

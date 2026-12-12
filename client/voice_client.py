@@ -82,10 +82,11 @@ class VoiceClient:
         self.chunk_duration = self.config.get('chunk_duration', 0.1)
         self.chunk_size = int(self.sample_rate * self.chunk_duration)
         self.backend = self.config.get('backend', 'origin')
-        # Hard safety cap: recording auto-stops after this many seconds so a
-        # missed/lost stop signal (e.g. a Hammerspoon reload orphaning the
-        # recorder) can never hold the mic open indefinitely.
-        self.max_record_seconds = self.config.get('max_record_seconds', 120)
+        # Recording runs until the next Option+V; this is only a backstop for a
+        # lost stop signal (e.g. a Hammerspoon reload orphaning the recorder),
+        # so it must sit far above any real dictation. It was 120s, which cut
+        # long dictations off mid-sentence. 0 or less disables it.
+        self.max_record_seconds = self.config.get('max_record_seconds', 7200)
         self.recording = False
         self.transcription = ""
 
@@ -175,7 +176,8 @@ class VoiceClient:
                 print("Recording... (press Ctrl+C or send SIGUSR1 to stop)")
                 start = loop.time()
                 while self.recording:
-                    if loop.time() - start > self.max_record_seconds:
+                    if (self.max_record_seconds > 0
+                            and loop.time() - start > self.max_record_seconds):
                         print(f"\n[Max record time {self.max_record_seconds}s reached - stopping]")
                         break
                     try:
@@ -263,7 +265,8 @@ class VoiceClient:
                 start = loop.time()
                 while self.recording:
                     await asyncio.sleep(0.1)
-                    if loop.time() - start > self.max_record_seconds:
+                    if (self.max_record_seconds > 0
+                            and loop.time() - start > self.max_record_seconds):
                         print(f"\n[Max record time {self.max_record_seconds}s reached - stopping]")
                         break
         finally:

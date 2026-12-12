@@ -19,10 +19,11 @@ if kill -0 "$PID" 2>/dev/null; then
     # Send SIGUSR1 to stop recording gracefully
     kill -USR1 "$PID"
 
-    # Wait for transcription to finish (up to 30 seconds). The model is
-    # preloaded so this is normally 1-2s; the margin avoids cutting off
-    # a longer utterance before its text is written.
-    for i in {1..300}; do
+    # Wait for transcription to finish. It takes about 3s per minute of audio
+    # (5 min -> 15s measured), more while TTS shares the GPU. The old 30s limit
+    # SIGKILLed long dictations before the text was written, pasting nothing.
+    # The 30 min backstop only guards a hung recorder.
+    for i in {1..18000}; do
         if ! kill -0 "$PID" 2>/dev/null; then
             break
         fi
