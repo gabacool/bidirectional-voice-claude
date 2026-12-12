@@ -6,7 +6,10 @@ numpy
 pyobjc-framework-Cocoa>=10.0
 
 # Local backend (Apple Silicon) - install these for backend: local
-mlx-qwen3-asr>=0.3.5
+# [aligner] adds nagisa (Japanese) and soynlp (Korean) for word timings via
+# Qwen3-ForcedAligner; without them alignment raises for those languages.
+# Verified live 2026-12-13 at 0.3.5 (nagisa 0.3.2, soynlp 0.0.493).
+mlx-qwen3-asr[aligner]>=0.3.5
 # One shared mlx-audio for Qwen/Breeze/Vireo/Fish. 0.6.8 verified live on
 # 2026-12-01 for Breeze (Gust real-time build, needs >=0.5.9) and Fish Drama 3.
 # Vireo and Qwen not re-checked on 0.6.8. Rollback: the git pin

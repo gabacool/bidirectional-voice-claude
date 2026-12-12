@@ -10,8 +10,18 @@ Endpoints (bound to 0.0.0.0 — LAN only, no auth):
 
   POST /v1/audio/transcriptions
                      multipart/form-data, field "file" (OpenAI STT shape;
-                     model/language/response_format accepted and ignored)
+                     model/language accepted and ignored)
                      -> JSON {"text": "..."}      (Qwen3-ASR STT)
+                     With response_format=verbose_json AND
+                     timestamp_granularities[]=word:
+                     -> JSON {"text", "language", "duration",
+                              "words": [{"word","start","end"}]}  (Qwen3-ASR +
+                        forced aligner; "words": [] plus "warning" if the
+                        aligner fails for the language; still HTTP 200)
+
+  POST /v1/audio/warmup
+                     (no body) loads the STT model and the forced aligner on
+                     the STT thread -> JSON {"ok": true}. Idempotent.
 
   POST /synthesize   JSON {"text": "..."}
                      -> WAV bytes, 24kHz mono 16-bit   (configured TTS engine, one blob)
@@ -192,13 +202,30 @@ def parse_multipart(content_type: str, body: bytes) -> dict:
     modules) so binary audio payloads pass through untouched. cgi was removed in
     Python 3.13, and email's text-oriented parser can corrupt binary parts.
     """
+    fields = {}
+    for name, filename, content in _iter_multipart_parts(content_type, body):
+        fields[name] = (filename, content)
+    return fields
+
+
+def multipart_values(content_type: str, body: bytes, name: str) -> list[bytes]:
+    """Every value of a repeated multipart field, in order.
+
+    ``parse_multipart`` keeps only the last part per name; OpenAI's
+    ``timestamp_granularities[]`` may repeat (``word`` and ``segment``).
+    """
+    return [content for n, _fn, content in _iter_multipart_parts(content_type, body)
+            if n == name]
+
+
+def _iter_multipart_parts(content_type: str, body: bytes):
+    """Yield ``(name, filename, raw_bytes)`` for each part of a multipart body."""
     m = re.search(r'boundary=(?:"([^"]+)"|([^;]+))', content_type or '')
     if not m:
-        return {}
+        return
     boundary = (m.group(1) or m.group(2)).strip().encode()
     delimiter = b'--' + boundary
 
-    fields = {}
     for segment in body.split(delimiter):
         # Drop the preamble (b'') and the closing '--\r\n' segment.
         if segment.startswith(b'\r\n'):
@@ -223,8 +250,7 @@ def parse_multipart(content_type: str, body: bytes) -> dict:
                 if fn:
                     filename = fn.group(1)
         if name is not None:
-            fields[name] = (filename, content)
-    return fields
+            yield name, filename, content
 
 
 def extract_upload(fields: dict, field_name: str) -> tuple[bytes | None, str | None]:
@@ -244,6 +270,24 @@ def extract_upload(fields: dict, field_name: str) -> tuple[bytes | None, str | N
     if not part[1]:
         return None, "empty"
     return part[1], None
+
+
+def wants_word_timings(content_type: str, body: bytes, fields: dict) -> bool:
+    """True when an OpenAI transcription request asks for per-word timings.
+
+    That is ``response_format=verbose_json`` together with ``word`` among the
+    ``timestamp_granularities[]`` values (the bracketed name is what OpenAI
+    clients send; the bare name is accepted too). Any other combination is a
+    plain request and keeps the plain ``{"text"}`` reply.
+    """
+    fmt = fields.get('response_format')
+    if fmt is None or fmt[1].decode('utf-8', 'replace').strip().lower() != 'verbose_json':
+        return False
+    granularities = (
+        multipart_values(content_type, body, 'timestamp_granularities[]')
+        + multipart_values(content_type, body, 'timestamp_granularities'))
+    return any(g.decode('utf-8', 'replace').strip().lower() == 'word'
+               for g in granularities)
 
 
 def error_body(message: str, openai_shape: bool) -> dict:
@@ -489,6 +533,8 @@ class VoiceAPIHandler(BaseHTTPRequestHandler):
             self._handle_transcribe()
         elif self.path == '/v1/audio/transcriptions':
             self._handle_openai_transcribe()
+        elif self.path == '/v1/audio/warmup':
+            self._handle_warmup()
         elif self.path == '/synthesize':
             self._handle_synthesize()
         elif self.path == '/v1/audio/speech':
@@ -646,11 +692,16 @@ class VoiceAPIHandler(BaseHTTPRequestHandler):
             self._respond_json(400, error_body(message, openai_shape))
             return
 
-        # Optional OpenAI form fields are accepted and ignored (logged once).
+        content_type = self.headers.get('Content-Type', '')
+        word_timings = openai_shape and wants_word_timings(content_type, body, fields)
+
+        # Optional OpenAI form fields are accepted and ignored (logged once);
+        # response_format counts as honoured only when it asked for word timings.
         if openai_shape:
             ignored = {k: v[1].decode('utf-8', 'replace')
                        for k in ('model', 'language', 'response_format')
-                       if (v := fields.get(k)) is not None}
+                       if (v := fields.get(k)) is not None
+                       and not (k == 'response_format' and word_timings)}
             if ignored:
                 print(f"[v1/audio/transcriptions] ignoring params: {ignored}",
                       file=sys.stderr, flush=True)
@@ -667,9 +718,14 @@ class VoiceAPIHandler(BaseHTTPRequestHandler):
             # and this model is only ever loaded and called on that one thread —
             # the invariant #21 established, now held per model instead of
             # globally.
-            text = self.server.stt_executor.submit(
-                self.server.stt.transcribe_file, wav_path).result()
-            self._respond_json(200, {"text": text})
+            if word_timings:
+                result = self.server.stt_executor.submit(
+                    self.server.stt.transcribe_file_words, wav_path).result()
+                self._respond_json(200, result)
+            else:
+                text = self.server.stt_executor.submit(
+                    self.server.stt.transcribe_file, wav_path).result()
+                self._respond_json(200, {"text": text})
         except Exception as e:
             print(f"[transcribe error] {e}", file=sys.stderr, flush=True)
             self._respond_json(500, error_body(str(e), openai_shape))
@@ -678,6 +734,22 @@ class VoiceAPIHandler(BaseHTTPRequestHandler):
                 os.unlink(wav_path)
             except OSError:
                 pass
+
+    def _handle_warmup(self) -> None:
+        """Load the ASR model and the forced aligner on the STT thread.
+
+        A request body, if any, is read and discarded. Loading on the executor
+        keeps the mlx stream thread-local invariant; a second call returns as
+        soon as the thread frees up (``LocalTranscriber.warmup`` is idempotent).
+        """
+        self._read_body()
+        try:
+            self.server.stt_executor.submit(self.server.stt.warmup).result()
+        except Exception as e:
+            print(f"[warmup error] {e}", file=sys.stderr, flush=True)
+            self._respond_json(500, error_body(str(e), openai_shape=True))
+            return
+        self._respond_json(200, {"ok": True})
 
     def _handle_synthesize(self):
         body = self._read_body()

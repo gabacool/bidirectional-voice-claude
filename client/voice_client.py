@@ -21,6 +21,9 @@ import yaml
 # Final transcription is written here for Hammerspoon to paste (opt-v stop).
 TRANSCRIPTION_FILE = "/tmp/parakeet_transcription.txt"
 
+# One second of 16 kHz audio, the warm-up pass through each STT model.
+STT_WARMUP_SAMPLES = 16000
+
 
 class LocalTranscriber:
     """Transcribe audio locally using Qwen3-ASR (mlx-qwen3-asr) on Apple Silicon.
@@ -33,6 +36,8 @@ class LocalTranscriber:
     def __init__(self, model_name: str):
         self.model_name = model_name
         self._session = None
+        self._aligner = None
+        self._warm = False
 
     def _ensure_model(self):
         """Lazy-load the model on first use."""
@@ -70,6 +75,85 @@ class LocalTranscriber:
         self._ensure_model()
         result = self._session.transcribe(audio_path)
         return (getattr(result, "text", "") or "").strip()
+
+    def _get_aligner(self):
+        """The one ForcedAligner this transcriber reuses (Qwen3-ForcedAligner).
+
+        ``Session.transcribe(return_timestamps=True)`` builds a fresh
+        ``ForcedAligner`` per call unless it is handed one; keeping a single
+        instance means the aligner model loads once. Like the ASR model it must
+        be used on the one STT inference thread (mlx streams are thread-local).
+        """
+        if self._aligner is None:
+            from mlx_qwen3_asr import ForcedAligner
+            self._aligner = ForcedAligner()
+        return self._aligner
+
+    def transcribe_file_words(self, audio_path: str) -> dict:
+        """Transcribe a WAV with per-word timings (OpenAI ``verbose_json`` words).
+
+        Returns ``{"text", "language", "duration", "words": [{"word", "start",
+        "end"}]}``. Times are seconds from the start of the file; words come
+        from the forced aligner (per character for Chinese; no punctuation, the
+        punctuation lives only in ``text``). ``language`` is the model's own
+        detection. ``duration`` is the audio length in seconds.
+
+        If alignment raises (e.g. a language whose tokenizer is missing), the
+        plain transcript is returned with ``"words": []`` and a ``"warning"``
+        naming the reason, so the caller still gets the text.
+        """
+        self._ensure_model()
+        import soundfile as sf
+        duration = float(sf.info(audio_path).duration)
+
+        warning = None
+        try:
+            result = self._session.transcribe(
+                audio_path, return_timestamps=True,
+                forced_aligner=self._get_aligner())
+        except Exception as e:
+            warning = f"word alignment failed: {type(e).__name__}: {e}"
+            result = self._session.transcribe(audio_path)
+
+        text = (getattr(result, "text", "") or "").strip()
+        words = []
+        for seg in (getattr(result, "segments", None) or []):
+            words.append({
+                "word": seg["text"],
+                "start": round(float(seg["start"]), 3),
+                "end": round(float(seg["end"]), 3),
+            })
+        if warning is None and text and not words:
+            warning = "aligner returned no words for a non-empty transcript"
+        out = {
+            "text": text,
+            "language": getattr(result, "language", "") or "",
+            "duration": round(duration, 3),
+            "words": words,
+        }
+        if warning is not None:
+            out["warning"] = warning
+        return out
+
+    def warmup(self) -> None:
+        """Load the ASR model and the aligner, and run each once.
+
+        The aligner otherwise loads only inside the first non-empty read (35 s
+        measured, download included), so a latency-sensitive caller warms it
+        here first. Must run on the STT inference thread. Idempotent: after the
+        first success a call returns at once.
+        """
+        if self._warm:
+            return
+        self._ensure_model()
+        aligner = self._get_aligner()
+        aligner._ensure_loaded()
+        # One tiny pass through each model so first-use kernel setup is paid
+        # here and not by the first real read. Content is irrelevant.
+        silence = np.zeros(STT_WARMUP_SAMPLES, dtype=np.float32)
+        self._session.transcribe(silence)
+        aligner.align(silence, "hello", "English")
+        self._warm = True
 
 
 class VoiceClient:
