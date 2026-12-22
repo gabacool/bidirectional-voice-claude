@@ -180,6 +180,10 @@ LAN routes (unchanged — Origin / Hermes / `agent_voice`):
 | POST | `/v1/audio/transcriptions` | OpenAI shape, field `file` | JSON `{"text": "..."}` |
 | POST | `/v1/audio/transcriptions` + `response_format=verbose_json` + `timestamp_granularities[]=word` | OpenAI shape, field `file` | JSON `{"text", "language", "duration", "words": [{"word","start","end"}]}`; if the aligner fails, `"words": []` + `"warning"` (HTTP 200) |
 | POST | `/v1/audio/warmup` | none | JSON `{"ok": true}` once the ASR model and the aligner are loaded (idempotent) |
+| POST | `/v1/audio/speakers` | none | JSON `{"run": id}`: who is speaking, for one live translation (see Speaker tags) |
+| POST | `/v1/audio/speakers/<run>` | JSON `{"at", "pcm", "lines": [{"id","start","end"}]}` | JSON `{"tags": [{"id","speaker"}]}` |
+| POST | `/v1/audio/speakers/<run>/finish` | none | JSON `{"tags", "refined": {id: speaker}}` |
+| DELETE | `/v1/audio/speakers/<run>` | none | JSON `{"ok": true}`; the run's audio is dropped |
 | POST | `/synthesize` | JSON `{"text": "..."}` | WAV, 24kHz mono 16-bit |
 | POST | `/v1/audio/speech` | JSON `{"input": "...", "voice"?, "response_format": "pcm"\|"wav"}` | streamed 24kHz PCM/WAV |
 | GET | `/health` | — | `ok tts=… voice=…` |
@@ -218,6 +222,21 @@ launchctl unload -w ~/Library/LaunchAgents/com.gabagool.voiceapi.plist
 ```
 
 Or run `client/scripts/start_voice_api.sh` in a terminal (not while the LaunchAgent is already bound to :9900). After a restart, the first Qwen/Breeze/Vireo/Fish request reloads weights (can take tens of seconds; Fish also runs its warm-up).
+
+### Speaker tags
+
+Tells the speakers of the dashboard's live translation apart. `client/speaker_tags.py` runs `speaker_tags/`, a Swift helper, as a child process: NVIDIA Nemotron 3 Diarization (who spoke when, at most 8 people at a time) and WeSpeaker ResNet34 voiceprints (catch two similar voices taken for one), both Core ML on the Neural Engine. The logic is the iPhone app's (gabacool/ultima-ios).
+
+```bash
+client/scripts/install_speaker_tags.sh   # once, and after a change in speaker_tags/; then restart the LaunchAgent
+```
+
+- **A run:** open it, push all audio from its first sample without gaps (16 kHz mono s16le, base64; `at` is the index of the push's first sample), with each finished line's start and end sample. A line is answered about 3 to 5 s after its end. `finish` looks at the whole recording once more and answers every line again; its numbers are counted anew.
+- **Audio** is held in memory only (115 MB an hour, at most four hours; past that the live tags go on and `refined` is empty) until `finish`, DELETE, or two minutes without a push.
+- **Not installed:** opening a run answers 503 and nothing else changes.
+- **Measured on the M4 Max:** eight 10-minute Chinese meetings with human labels (AliMeeting, AISHELL-4): 406 of 425 lines right live, 414 after the second pass. An hour of audio costs 2.9 minutes of computing live and 17 s for the second pass, with a peak of about 1 GB. A speech read takes the same time beside it (0.43 s and 0.44 s).
+- **Weak spots:** lines under half a second, two people talking at once, a new voice's first lines (the second pass corrects most).
+- **Measure again:** `speaker-tags bench <nemotron3> <wespeaker> <wav> <lines.json> [out.json]`.
 
 ### Rollback
 
@@ -305,6 +324,7 @@ nvidia_parakeet/
 │   ├── fish_tts_engine.py   # Fish Audio Drama 3 (mlx-audio): piece loop, stall recovery, codec carry
 │   ├── tools/fish_gate.py   # live gate script for the Fish engine
 │   ├── tts_daemon.py        # unused (Option+S now uses :9900)
+│   ├── speaker_tags.py      # who is speaking: runs the speaker_tags/ helper
 │   ├── voice_api.py         # LAN STT/TTS + localhost Option+S
 │   ├── hammerspoon/init.lua
 │   ├── launchd/com.gabagool.voiceapi.plist
@@ -312,6 +332,7 @@ nvidia_parakeet/
 ├── docs/
 │   ├── [KB]fish-tts-tuning-lessons_20261020.html   # how the Fish TTS was made to work
 │   └── superpowers/specs/   # design specs (Fish engine, stall + volume fix)
+├── speaker_tags/            # Swift helper (Core ML) behind /v1/audio/speakers
 └── server/                  # origin ASR + Piper
 ```
 

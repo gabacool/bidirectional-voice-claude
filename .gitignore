@@ -27,3 +27,6 @@ client/voices/
 # OS
 .DS_Store
 Thumbs.db
+
+# Swift build output
+speaker_tags/.build/
