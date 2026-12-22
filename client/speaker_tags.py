@@ -85,6 +85,7 @@ class _Helper:
 class _Run:
     helper: _Helper
     received: int = 0  # samples
+    last_at: int = -1  # where the last push started
     touched: float = 0.0
     finishing: bool = False
     tags: list[dict] = field(default_factory=list)  # answered, not yet handed out
@@ -151,7 +152,9 @@ class SpeakerTags:
             run = self._get(run_id)
             if at > run.received:
                 raise SpeakerError(409, f"audio is missing: have {run.received} samples, got sample {at}")
-            tags = (run.handed if at < run.received else []) + run.tags
+            # The same start again is a repeat, or the next push of a silent stream: a tag sent twice does no harm.
+            tags = (run.handed if at < run.received or at == run.last_at else []) + run.tags
+            run.last_at = at
             run.handed, run.tags = tags, []
             fresh = pcm[(run.received - at) * 2:]
             run.received += len(fresh) // 2

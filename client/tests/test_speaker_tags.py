@@ -53,7 +53,8 @@ def test_a_line_gets_the_speaker_of_its_own_span_and_each_tag_comes_once(speaker
     run = speakers.open()
     speakers.push(run, audio(0, [7, 7, 8, 8], [(1, 0, 2), (2, 2, 4)]))
     assert tags_of(speakers, run, 4, 2) == [{"id": 1, "speaker": 7}, {"id": 2, "speaker": 8}]
-    assert speakers.push(run, audio(4, [])) == []
+    speakers.push(run, audio(4, [9]))
+    assert speakers.push(run, audio(5, [])) == []
 
 
 def test_a_push_sent_again_adds_only_the_new_samples(speakers):
@@ -219,6 +220,16 @@ def test_tags_in_a_lost_answer_come_again_with_the_repeated_push(speakers):
     assert lost == [{"id": 1, "speaker": 7}]
     time.sleep(0.2)
     assert speakers.push(run, second) == [{"id": 1, "speaker": 7}, {"id": 2, "speaker": 9}], "line 2 is asked about once"
+    assert speakers.push(run, audio(3, [])) == []
+
+
+def test_tags_in_a_lost_answer_come_again_when_the_push_had_no_audio(speakers):
+    run = speakers.open()
+    speakers.push(run, audio(0, [7, 8], [(1, 0, 1)]))
+    time.sleep(0.2)
+    assert speakers.push(run, audio(2, [])) == [{"id": 1, "speaker": 7}]
+    assert speakers.push(run, audio(2, [])) == [{"id": 1, "speaker": 7}]
+    speakers.push(run, audio(2, [9]))
     assert speakers.push(run, audio(3, [])) == []
 
 
