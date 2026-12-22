@@ -23,6 +23,14 @@ Endpoints (bound to 0.0.0.0 — LAN only, no auth):
                      (no body) loads the STT model and the forced aligner on
                      the STT thread -> JSON {"ok": true}. Idempotent.
 
+  POST /v1/audio/speakers              -> {"run": id}  (who is speaking, for live translation)
+  POST /v1/audio/speakers/<run>        JSON {"at", "pcm": base64 s16le 16 kHz mono,
+                     "lines": [{"id","start","end"}]} -> {"tags": [{"id","speaker"}]}
+  POST /v1/audio/speakers/<run>/finish -> {"tags": [...], "refined": {id: speaker}}
+  DELETE /v1/audio/speakers/<run>      drops the run and its audio
+                     See speaker_tags.py. 503 when the helper is not installed. Audio is
+                     held in memory only, until finish, DELETE or two idle minutes.
+
   POST /synthesize   JSON {"text": "..."}
                      -> WAV bytes, 24kHz mono 16-bit   (configured TTS engine, one blob)
 
@@ -76,6 +84,7 @@ from tts_client import (
     create_local_tts,
     replace_or_reconfigure_tts,
 )
+from speaker_tags import SpeakerError, SpeakerTags
 from voice_client import LocalTranscriber
 
 DEFAULT_PORT = 9900
@@ -99,6 +108,8 @@ SPEECH_STREAMING_INTERVAL = 0.5
 STREAM_QUEUE_MAXSIZE = 4
 # Playback seek step is in samples at the local TTS rate (24 kHz).
 SPEAK_SAMPLE_RATE = 24000
+#: Who is speaking (live translation). Not to be confused with SPEAKER_PATHS, the loudspeaker.
+SPEAKERS_PATH = '/v1/audio/speakers'
 SPEAKER_PATHS = ('/speak', '/stop', '/seek/back', '/seek/forward', '/save')
 DEFAULT_TTS_DOWNLOADS = Path.home() / 'Downloads'
 
@@ -535,12 +546,46 @@ class VoiceAPIHandler(BaseHTTPRequestHandler):
             self._handle_openai_transcribe()
         elif self.path == '/v1/audio/warmup':
             self._handle_warmup()
+        elif self.path == SPEAKERS_PATH or self.path.startswith(SPEAKERS_PATH + '/'):
+            self._handle_speakers()
         elif self.path == '/synthesize':
             self._handle_synthesize()
         elif self.path == '/v1/audio/speech':
             self._handle_speech()
         else:
             self._respond_json(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        run_id = self.path.removeprefix(SPEAKERS_PATH + '/')
+        if run_id == self.path or '/' in run_id:
+            self._respond_json(404, {"error": "not found"})
+            return
+        self.server.speakers.close(run_id)
+        self._respond_json(200, {"ok": True})
+
+    def _handle_speakers(self) -> None:
+        """Speaker tags: open a run, push audio and lines to it, finish it (speaker_tags.py)."""
+        body = self._read_body()
+        parts = self.path.removeprefix(SPEAKERS_PATH).strip('/').split('/')
+        speakers = self.server.speakers
+        try:
+            if parts == ['']:
+                self._respond_json(200, {"run": speakers.open()})
+            elif len(parts) == 1:
+                try:
+                    push = json.loads(body)
+                except ValueError:
+                    push = None
+                if not isinstance(push, dict):
+                    raise SpeakerError(400, "body must be a JSON object")
+                self._respond_json(200, {"tags": speakers.push(parts[0], push)})
+            elif len(parts) == 2 and parts[1] == 'finish':
+                self._respond_json(200, speakers.finish(parts[0]))
+            else:
+                self._respond_json(404, {"error": "not found"})
+        except SpeakerError as e:
+            print(f"[speakers] {e}", file=sys.stderr, flush=True)
+            self._respond_json(e.status, error_body(str(e), openai_shape=True))
 
     def _handle_seek(self, direction: int) -> None:
         """Rewind (direction<0) or fast-forward while something is playing."""
@@ -1011,6 +1056,7 @@ def main():
     server.stt = stt
     server.tts_executor = tts_executor
     server.stt_executor = stt_executor
+    server.speakers = SpeakerTags()  # its helper starts with the first run
     server.speak_lock = threading.Lock()
     server.stop_event = threading.Event()
     server.pause_event = threading.Event()
