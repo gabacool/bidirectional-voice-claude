@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import queue
 import subprocess
 import threading
 import time
@@ -28,6 +29,8 @@ MAX_RUNS = 4
 START_TIMEOUT_S = 90.0
 #: The second pass takes about ten seconds per hour of audio.
 FINISH_TIMEOUT_S = 300.0
+#: A helper that has not taken a command for this long hangs.
+WRITE_TIMEOUT_S = 30.0
 
 
 class SpeakerError(Exception):
@@ -38,76 +41,128 @@ class SpeakerError(Exception):
         self.status = status
 
 
+class _Helper:
+    """One helper process. Commands go through a queue and a thread of their own: a helper that stops reading must
+    not hold up a request."""
+
+    def __init__(self, command: list[str], clock: Callable[[], float]) -> None:
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.ready = False
+        self._clock = clock
+        self._commands: queue.SimpleQueue[dict | None] = queue.SimpleQueue()
+        self._writing_since: float | None = None
+        threading.Thread(target=self._write, daemon=True, name="speaker-tags-write").start()
+
+    def send(self, command: dict) -> None:
+        self._commands.put(command)
+
+    def hangs(self, timeout_s: float) -> bool:
+        since = self._writing_since
+        return since is not None and self._clock() - since > timeout_s
+
+    def kill(self) -> None:
+        self.process.kill()  # SIGKILL: a stopped process ends too
+
+    def ended(self) -> int:
+        """Its output is closed: wait for it, and let the writer go."""
+        self._commands.put(None)
+        return self.process.wait()
+
+    def _write(self) -> None:
+        assert self.process.stdin is not None
+        while (command := self._commands.get()) is not None:
+            self._writing_since = self._clock()
+            try:
+                self.process.stdin.write(json.dumps(command).encode() + b"\n")
+                self.process.stdin.flush()
+            except (OSError, ValueError):
+                return  # it ended: `SpeakerTags._read` sees it too
+            finally:
+                self._writing_since = None
+
+
 @dataclass
 class _Run:
+    helper: _Helper
     received: int = 0  # samples
     touched: float = 0.0
     finishing: bool = False
     tags: list[dict] = field(default_factory=list)  # answered, not yet handed out
+    handed: list[dict] = field(default_factory=list)  # in the last push's answer, which may have got lost
+    asked: set[int] = field(default_factory=set)  # lines
     refined: dict[str, int] | None = None
     error: str | None = None
 
 
 class SpeakerTags:
-    """The helper process and its runs. Thread-safe: every request has its own thread."""
+    """The helper process and its runs. Thread-safe: every request has its own thread.
+
+    A helper that ends, does not get ready, does not take its commands or does not finish a run in time is dropped, with
+    its runs; the next run starts a new one.
+    """
 
     def __init__(self, command: list[str] | None = None, *, idle_s: float = IDLE_S,
                  start_timeout_s: float = START_TIMEOUT_S, finish_timeout_s: float = FINISH_TIMEOUT_S,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 write_timeout_s: float = WRITE_TIMEOUT_S, clock: Callable[[], float] = time.monotonic) -> None:
         self._command = command or COMMAND
         self._idle_s = idle_s
         self._start_timeout_s = start_timeout_s
         self._finish_timeout_s = finish_timeout_s
+        self._write_timeout_s = write_timeout_s
         self._clock = clock
         self._changed = threading.Condition()
-        self._writing = threading.Lock()
         self._runs: dict[str, _Run] = {}
-        self._process: subprocess.Popen | None = None
-        self._ready = False
+        self._helper: _Helper | None = None
 
     # -- requests ------------------------------------------------------------------ #
 
     def open(self) -> str:
         """Start a run (and the helper, when it is not running). Returns the run's id."""
         with self._changed:
-            self._drop_idle()
+            self._tidy()
             if len(self._runs) >= MAX_RUNS:
                 raise SpeakerError(503, "too many live translations with speaker tags")
-            process = self._start()
-            waited = self._changed.wait_for(lambda: self._ready or self._process is not process, self._start_timeout_s)
-            if not waited or self._process is not process:
+            helper = self._helper or self._start()
+            self._changed.wait_for(lambda: helper.ready or self._helper is not helper, self._start_timeout_s)
+            if self._helper is not helper or not helper.ready:
+                self._drop(helper, "the speaker models did not load")
                 raise SpeakerError(503, "the speaker models did not load")
             run_id = uuid.uuid4().hex
-            self._runs[run_id] = _Run(touched=self._clock())
-        self._send({"op": "open", "run": run_id})
+            self._runs[run_id] = _Run(helper, touched=self._clock())
+            helper.send({"op": "open", "run": run_id})
         return run_id
 
     def push(self, run_id: str, body: dict) -> list[dict]:
         """The next audio and finished lines of a run; the tags answered since the last push.
 
-        ``at`` is the stream's sample index of the first sample in ``pcm``. Samples received before are skipped, so a
-        push whose answer got lost can be sent again; a gap is refused, since every line's span counts from the start.
+        ``at`` is the stream's sample index of the first sample in ``pcm``. A push whose answer got lost can be sent
+        again: its audio and lines are taken once, and the lost tags come again. A gap is refused, since every line's
+        span counts from the start.
         """
         try:
             at, pcm = int(body["at"]), base64.b64decode(body["pcm"], validate=True)
             lines = [(int(line["id"]), int(line["start"]), int(line["end"])) for line in body.get("lines", [])]
-        except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError, binascii.Error) as exc:
             raise SpeakerError(400, f"unreadable push: {exc!r}") from exc
         if len(pcm) % 2 or at < 0:
             raise SpeakerError(400, "pcm must be whole 16-bit samples from a sample index of 0 or more")
         with self._changed:
+            self._tidy()
             run = self._get(run_id)
             if at > run.received:
                 raise SpeakerError(409, f"audio is missing: have {run.received} samples, got sample {at}")
+            tags = (run.handed if at < run.received else []) + run.tags
+            run.handed, run.tags = tags, []
             fresh = pcm[(run.received - at) * 2:]
             run.received += len(fresh) // 2
             run.touched = self._clock()
-            tags, run.tags = run.tags, []
-            # Written under the lock: two pushes of one run must reach the helper in order.
+            # Queued under the lock: two pushes of one run must reach the helper in order.
             if fresh:
-                self._send({"op": "audio", "run": run_id, "pcm": base64.b64encode(fresh).decode()})
+                run.helper.send({"op": "audio", "run": run_id, "pcm": base64.b64encode(fresh).decode()})
             for line, start, end in lines:
-                self._send({"op": "line", "run": run_id, "id": line, "start": start, "end": end})
+                if line not in run.asked:
+                    run.asked.add(line)
+                    run.helper.send({"op": "line", "run": run_id, "id": line, "start": start, "end": end})
         return tags
 
     def finish(self, run_id: str) -> dict:
@@ -115,10 +170,11 @@ class SpeakerTags:
         with self._changed:
             run = self._get(run_id)
             run.finishing = True
-            self._send({"op": "finish", "run": run_id})
+            run.helper.send({"op": "finish", "run": run_id})
             try:
                 if not self._changed.wait_for(lambda: run.refined is not None or run.error is not None,
                                               self._finish_timeout_s):
+                    self._drop(run.helper, "the speaker helper did not answer")
                     raise SpeakerError(504, "the second pass took too long")
                 if run.refined is None:
                     raise SpeakerError(500, run.error or "the speaker models failed")
@@ -129,16 +185,20 @@ class SpeakerTags:
     def close(self, run_id: str) -> None:
         """Drop a run and its audio. An unknown run is already closed."""
         with self._changed:
-            if self._runs.pop(run_id, None) is not None:
-                self._send({"op": "close", "run": run_id})
+            run = self._runs.pop(run_id, None)
+            if run is not None:
+                run.error = "the run was closed"  # for a `finish` still waiting
+                run.helper.send({"op": "close", "run": run_id})
+                self._changed.notify_all()
 
     def shutdown(self) -> None:
         """Stop the helper."""
         with self._changed:
-            process, self._process = self._process, None
-        if process is not None:
-            process.terminate()
-            process.wait(timeout=5)
+            helper = self._helper
+            if helper is not None:
+                self._drop(helper, "the voice service is stopping")
+        if helper is not None:
+            helper.process.wait(timeout=5)
 
     # -- with the lock held -------------------------------------------------------- #
 
@@ -148,66 +208,60 @@ class SpeakerTags:
             raise SpeakerError(404, "no such run")
         if run.error is not None:
             del self._runs[run_id]
-            self._send({"op": "close", "run": run_id})
+            run.helper.send({"op": "close", "run": run_id})
             raise SpeakerError(500, run.error)
         return run
 
-    def _drop_idle(self) -> None:
+    def _tidy(self) -> None:
+        """Drop a helper that hangs, and the runs nobody uses any more."""
+        if self._helper is not None and self._helper.hangs(self._write_timeout_s):
+            self._drop(self._helper, "the speaker helper did not answer")
         now = self._clock()
         for run_id, run in list(self._runs.items()):
             if not run.finishing and now - run.touched > self._idle_s:
                 del self._runs[run_id]
-                self._send({"op": "close", "run": run_id})
+                run.helper.send({"op": "close", "run": run_id})
 
-    def _start(self) -> subprocess.Popen:
-        if self._process is not None:
-            return self._process
-        self._ready = False
+    def _start(self) -> _Helper:
         try:
-            process = subprocess.Popen(self._command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            helper = _Helper(self._command, self._clock)
         except OSError as exc:
             raise SpeakerError(503, f"speaker tags are not installed: {exc}") from exc
-        self._process = process
-        threading.Thread(target=self._read, args=(process,), daemon=True, name="speaker-tags").start()
-        threading.Thread(target=self._reap, args=(process,), daemon=True, name="speaker-tags-idle").start()
-        return process
+        self._helper = helper
+        threading.Thread(target=self._read, args=(helper,), daemon=True, name="speaker-tags").start()
+        threading.Thread(target=self._watch, args=(helper,), daemon=True, name="speaker-tags-idle").start()
+        return helper
+
+    def _drop(self, helper: _Helper, why: str) -> None:
+        """End a helper and fail its runs. The next run starts a new one."""
+        helper.kill()
+        if self._helper is helper:
+            self._helper = None
+        for run in self._runs.values():
+            if run.helper is helper and run.error is None:
+                run.error = why
+        self._changed.notify_all()
 
     # -- the helper's side ----------------------------------------------------------- #
 
-    def _send(self, command: dict) -> None:
-        process = self._process
-        if process is None or process.stdin is None:
-            return  # it ended: `_read` has failed the runs
-        with self._writing:
-            try:
-                process.stdin.write(json.dumps(command).encode() + b"\n")
-                process.stdin.flush()
-            except (OSError, ValueError):
-                pass  # it ended: `_read` sees it too
-
-    def _read(self, process: subprocess.Popen) -> None:
-        assert process.stdout is not None
-        for line in process.stdout:
+    def _read(self, helper: _Helper) -> None:
+        assert helper.process.stdout is not None
+        for line in helper.process.stdout:
             try:
                 event = json.loads(line)
             except ValueError:
                 continue
             with self._changed:
-                self._apply(event)
+                self._apply(helper, event)
                 self._changed.notify_all()
-        code = process.wait()
+        code = helper.ended()
         with self._changed:
-            if self._process is process:
-                self._process = None
-                self._ready = False
-            for run in self._runs.values():
-                run.error = f"the speaker helper ended (exit {code})"
-            self._changed.notify_all()
+            self._drop(helper, f"the speaker helper ended (exit {code})")
 
-    def _apply(self, event: dict) -> None:
+    def _apply(self, helper: _Helper, event: dict) -> None:
         kind = event.get("event")
         if kind == "ready":
-            self._ready = True
+            helper.ready = True
             return
         run = self._runs.get(event.get("run", ""))
         if run is None:
@@ -219,9 +273,9 @@ class SpeakerTags:
         elif kind == "failed":
             run.error = event.get("message") or "the speaker models failed"
 
-    def _reap(self, process: subprocess.Popen) -> None:
-        """Drop abandoned runs even when no new run is opened: their audio must not stay in memory."""
-        while process.poll() is None:
+    def _watch(self, helper: _Helper) -> None:
+        """Tidy without a request: an abandoned run's audio must not stay in memory."""
+        while helper.process.poll() is None:
             time.sleep(min(self._idle_s, 30.0))
             with self._changed:
-                self._drop_idle()
+                self._tidy()

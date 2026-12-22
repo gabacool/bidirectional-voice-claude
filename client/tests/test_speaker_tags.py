@@ -4,6 +4,8 @@ protocol without its models (``fake_speaker_helper.py``)."""
 import base64
 import http.client
 import json
+import os
+import signal
 import struct
 import sys
 import threading
@@ -67,7 +69,7 @@ def test_missing_audio_is_refused(speakers):
     refused(409, speakers.push, run, audio(2, [1]))
 
 
-@pytest.mark.parametrize("body", [{}, {"at": 0, "pcm": "%%"}, {"at": 0, "pcm": "AA=="}, {"at": -1, "pcm": ""},
+@pytest.mark.parametrize("body", [{}, {"at": 0, "pcm": "%%"}, {"at": 0, "pcm": "AA=="}, {"at": -1, "pcm": ""}, {"at": float("inf"), "pcm": ""},
                                   {"at": 0, "pcm": "", "lines": [{"id": 1}]}])
 def test_an_unreadable_push_is_a_400_and_the_run_goes_on(speakers, body):
     run = speakers.open()
@@ -136,6 +138,88 @@ def test_a_helper_that_dies_fails_a_waiting_finish_and_the_next_run_starts_a_new
     fresh = speakers.open()
     speakers.push(fresh, audio(0, [5], [(1, 0, 1)]))
     assert tags_of(speakers, fresh, 1, 1) == [{"id": 1, "speaker": 5}]
+
+
+def in_thread(call, *args) -> tuple[threading.Thread, list]:
+    """Run a call beside the test; the list gets its result or its SpeakerError."""
+    out: list = []
+
+    def run():
+        try:
+            out.append(call(*args))
+        except SpeakerError as exc:
+            out.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, out
+
+
+def test_a_helper_that_stops_reading_holds_up_nobody_and_is_replaced():
+    speakers = SpeakerTags(HELPER, start_timeout_s=10, write_timeout_s=0.3)
+    try:
+        run, other = speakers.open(), speakers.open()
+        os.kill(speakers._helper.process.pid, signal.SIGSTOP)
+        for second in range(5):  # far more than the pipe holds
+            thread, _ = in_thread(speakers.push, run, audio(second * 16000, [1] * 16000))
+            thread.join(2)
+            assert not thread.is_alive(), "a push waits for the helper"
+        thread, _ = in_thread(speakers.close, other)
+        thread.join(2)
+        assert not thread.is_alive(), "DELETE waits for the helper"
+        time.sleep(0.4)
+        fresh = speakers.open()
+        assert "did not answer" in refused(500, speakers.push, run, audio(80000, [1]))
+        speakers.push(fresh, audio(0, [5], [(1, 0, 1)]))
+        assert tags_of(speakers, fresh, 1, 1) == [{"id": 1, "speaker": 5}]
+    finally:
+        speakers.shutdown()
+
+
+def test_a_helper_that_hangs_while_loading_is_replaced_at_the_next_run(tmp_path):
+    speakers = SpeakerTags([*HELPER, "--hang-first-start", str(tmp_path / "hung")], start_timeout_s=2)
+    try:
+        refused(503, speakers.open)
+        speakers.push(speakers.open(), audio(0, [1]))
+    finally:
+        speakers.shutdown()
+
+
+def test_a_helper_that_never_finishes_a_run_is_replaced():
+    speakers = SpeakerTags(HELPER, start_timeout_s=10, finish_timeout_s=0.5)
+    try:
+        run = speakers.open()
+        speakers.push(run, audio(0, [777]))
+        stuck = speakers._helper
+        refused(504, speakers.finish, run)
+        fresh = speakers.open()
+        assert speakers._helper is not stuck
+        speakers.push(fresh, audio(0, [5], [(1, 0, 1)]))
+        assert speakers.finish(fresh)["refined"] == {"1": 105}
+    finally:
+        speakers.shutdown()
+
+
+def test_closing_a_run_ends_its_finish_at_once(speakers):
+    run = speakers.open()
+    speakers.push(run, audio(0, [777]))
+    thread, out = in_thread(speakers.finish, run)
+    time.sleep(0.1)
+    speakers.close(run)
+    thread.join(2)
+    assert [str(x) for x in out] == ["the run was closed"]
+
+
+def test_tags_in_a_lost_answer_come_again_with_the_repeated_push(speakers):
+    run = speakers.open()
+    speakers.push(run, audio(0, [7, 8], [(1, 0, 1)]))
+    time.sleep(0.2)
+    second = audio(2, [9], [(2, 2, 3)])
+    lost = speakers.push(run, second)
+    assert lost == [{"id": 1, "speaker": 7}]
+    time.sleep(0.2)
+    assert speakers.push(run, second) == [{"id": 1, "speaker": 7}, {"id": 2, "speaker": 9}], "line 2 is asked about once"
+    assert speakers.push(run, audio(3, [])) == []
 
 
 @pytest.mark.parametrize("command", [["/nowhere/speaker-tags"], [*HELPER, "--fail-start"]])
