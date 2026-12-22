@@ -33,13 +33,13 @@ def audio(at: int, values: list[int], lines: list[tuple[int, int, int]] = ()) ->
 
 
 def tags_of(speakers: SpeakerTags, run: str, at: int, count: int) -> list[dict]:
-    """Push nothing until ``count`` tags came back."""
-    got: list[dict] = []
+    """Push nothing until ``count`` tags came back (a push without audio gets the last tags again)."""
+    got: dict[int, dict] = {}
     deadline = time.monotonic() + 5
     while len(got) < count and time.monotonic() < deadline:
-        got += speakers.push(run, audio(at, []))
+        got |= {tag["id"]: tag for tag in speakers.push(run, audio(at, []))}
         time.sleep(0.01)
-    return got
+    return list(got.values())
 
 
 def refused(status: int, call, *args) -> str:
